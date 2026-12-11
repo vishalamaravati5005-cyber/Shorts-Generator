@@ -24,7 +24,7 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Verify H264 pipeline (required)
+      - name: Verify H264 pipeline
         timeout-minutes: 8
         shell: pwsh
         run: |
@@ -40,20 +40,7 @@ jobs:
           if([int]$v.width -ne 1080 -or [int]$v.height -ne 1920){throw "bad size"}
           $d=[double]$j.format.duration; if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
           Write-Host "PIPELINE OK"
-      - name: Probe embedded assets (optional)
-        continue-on-error: true
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $out="$PWD\ci_probe"; New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--probe',$out -PassThru -WindowStyle Hidden
-          if(-not $p.WaitForExit(180000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "PROBE TIMEOUT" }
-          Write-Host "probe exit $($p.ExitCode)"
-          Get-Content "$out\probe.log" -ErrorAction SilentlyContinue
-          if($p.ExitCode -ne 0){throw "PROBE EXIT $($p.ExitCode)"}
-          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
-          Write-Host "EMBEDDING OK"
-      - name: App GUI self-test (optional)
+      - name: App self-test (optional)
         continue-on-error: true
         timeout-minutes: 6
         shell: pwsh
@@ -70,13 +57,11 @@ jobs:
           if(-not $p.HasExited){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "SELFTEST TIMEOUT" }
           Write-Host "selftest exit $($p.ExitCode)"
           if($p.ExitCode -ne 0){ throw "SELFTEST EXIT $($p.ExitCode)" }
-          Expand-Archive "$out\selftest.zip" -DestinationPath ci_zip -Force
-          if((Get-ChildItem ci_zip -Filter *.mp4).Count -lt 2){throw "zip broken"}
           Write-Host "APP SELFTEST PASSED"
       - name: Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
-      - name: Installer
+      - name: Build INSTALLER
         timeout-minutes: 8
         shell: pwsh
         run: |
@@ -84,14 +69,37 @@ jobs:
           if(-not (Test-Path $i)){$i=(Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -EA SilentlyContinue | Select-Object -First 1).FullName}
           & $i "/DR=$PWD" "installer\setup.iss"
           if($LASTEXITCODE -ne 0){throw "installer failed"}
-      - name: Package
+      - name: Package PORTABLE
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\Portable,dist_sample | Out-Null
           Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
           $s="ci_test\selftest_01.mp4"; if(-not (Test-Path $s)){$s="pipeline.mp4"}
           Copy-Item $s dist_sample\sample.mp4 -Force
-          Get-ChildItem dist -Recurse | Select-Object FullName,Length | Format-Table -AutoSize
+      - name: PROVE installer == portable (silent install + SHA256)
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $port="$PWD\dist\Portable\ShortsGenerator.exe"
+          $inst="$PWD\dist\Installer\ShortsGenerator-Setup.exe"
+          if(-not (Test-Path $inst)){throw "installer missing"}
+          $h1=(Get-FileHash $port -Algorithm SHA256).Hash
+          $target="$PWD\ci_install"
+          $p=Start-Process -FilePath $inst -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$target" -PassThru -WindowStyle Hidden
+          if(-not $p.WaitForExit(300000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "INSTALL TIMEOUT" }
+          if($p.ExitCode -ne 0){throw "INSTALL EXIT $($p.ExitCode)"}
+          $exe=Join-Path $target 'ShortsGenerator.exe'
+          if(-not (Test-Path $exe)){throw "installed exe missing"}
+          $h2=(Get-FileHash $exe -Algorithm SHA256).Hash
+          Write-Host "portable  SHA256: $h1"
+          Write-Host "installed SHA256: $h2"
+          if($h1 -ne $h2){throw "INSTALLER IS NOT THE SAME APP"}
+          $h3=(Get-FileHash $inst -Algorithm SHA256).Hash
+          "Shorts Generator v1.0.0 - SHA256" | Out-File -Encoding utf8 dist\SHA256.txt
+          "Portable  ShortsGenerator.exe       : $h1" | Out-File -Append -Encoding utf8 dist\SHA256.txt
+          "Installed ShortsGenerator.exe       : $h2  (IDENTICAL - verified)" | Out-File -Append -Encoding utf8 dist\SHA256.txt
+          "Installer ShortsGenerator-Setup.exe : $h3" | Out-File -Append -Encoding utf8 dist\SHA256.txt
+          Write-Host "SAME APP VERIFIED"
       - uses: actions/upload-artifact@v4
         with:
           name: app

@@ -5,7 +5,7 @@ ffx/
 ff.zip
 ffprobe.exe
 ci_test/
-ci_probe/
+ci_install/
 ci_zip/
 probe.json
 *.png
