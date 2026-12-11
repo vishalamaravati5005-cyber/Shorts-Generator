@@ -34,6 +34,13 @@ static void DBG(const W& m){ if(g_dbg.empty())return;
   HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
   if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
   std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
+static std::string U8(const W& w);
+static bool g_head=false; static W g_dbg;
+static void DBG(const W& m){ if(g_dbg.empty())return;
+  W p=g_dbg+L"\\selftest.log";
+  HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+  if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
+  std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
 #define ICO 101
 #define RFB 201
 #define RFD 202
@@ -295,7 +302,7 @@ static void Work(VW ls){
     Stat(L"Rendering video "+std::to_wstring(i+1)+L" of "+std::to_wstring(tot)+L" ...",ls[i].substr(0,min<size_t>(110,ls[i].size())));
     tgt=(i+.30f)/tot;PostMessageW(hM,UM_P,0,0);
     W png=Jn(dFrm,L"frame_"+Pad(i+1,4)+L".png"),e;
-    if(!Frm(ls[i],png,e)){err1=e;bad=true;break;}
+    DBG(L"render "+std::to_wstring(i+1));if(!Frm(ls[i],png,e)){err1=e;bad=true;break;}
     Stat(L"Encoding H.264 video "+std::to_wstring(i+1)+L" of "+std::to_wstring(tot)+L" ...",L"1080x1920 - 5s - 30fps - AAC 192k");
     tgt=(i+.60f)/tot;PostMessageW(hM,UM_P,0,0);
     W out=Jn(Shp(dir),Pad(i+1,3)+L"_"+Slug(ls[i])+L".mp4");
@@ -333,13 +340,13 @@ static void Log(const W& dir,const W& msg){W p=Jn(dir,L"selftest.log");
 static int SelfTest(const W& dirIn){
   wchar_t fb[MAX_PATH];GetFullPathNameW(dirIn.c_str(),MAX_PATH,fb,0);W dir=fb;
   Md(dir);g_dbg=dir;Log(dir,L"selftest start");DBG(L"extracting ffmpeg...");
-  if(!Res(RFF,pFF)){Log(dir,L"FAIL ffmpeg");return 2;}DBG(L"ffmpeg ready");
+  if(!Res(RFF,pFF)){Log(dir,L"FAIL ffmpeg");return 2;}DBG(L"ffmpeg ready");DBG(L"ffmpeg ready");
   W lng;for(int i=0;i<40;i++)lng+=L"Lord, thank You for this day, guide my steps and fill my heart with peace. ";
   VW ls={L"Lord, guide my steps today and fill my heart with peace.",Trm(lng)},outs;
   for(int i=0;i<2;i++){W e,png=Jn(dir,L"f"+Pad(i+1,2)+L".png");
-    DBG(L"render "+std::to_wstring(i+1));if(!Frm(ls[i],png,e)){Log(dir,L"FAIL render: "+e);return 3;}DBG(L"render ok");
+    DBG(L"render "+std::to_wstring(i+1));DBG(L"render "+std::to_wstring(i+1));if(!Frm(ls[i],png,e)){Log(dir,L"FAIL render: "+e);return 3;}DBG(L"render ok");
     W out=Jn(Shp(dir),L"selftest_"+Pad(i+1,2)+L".mp4");
-    DBG(L"encode "+std::to_wstring(i+1));if(!Enc(png,out,e,0)){Log(dir,L"FAIL encode: "+e);return 4;}DBG(L"encode ok");
+    DBG(L"encode "+std::to_wstring(i+1));DBG(L"encode "+std::to_wstring(i+1));if(!Enc(png,out,e,0)){Log(dir,L"FAIL encode: "+e);return 4;}DBG(L"encode ok");
     outs.push_back(out);DeleteFileW(png.c_str());Log(dir,L"ok "+Bnm(out));}
   W e;if(!Zip(outs,Jn(dir,L"selftest.zip"),e)){Log(dir,L"FAIL zip: "+e);return 5;}
   Log(dir,L"OK");return 0;}
@@ -385,6 +392,33 @@ static LRESULT CALLBACK WP(HWND hw,UINT ms,WPARAM wp,LPARAM lp){
   case WM_DESTROY:KillTimer(hw,1);PostQuitMessage(0);return 0;}
   return DefWindowProcW(hw,ms,wp,lp);}
 int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR,int ns){
+  /* SG_PATCH_V2 */ hI=hi;
+  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+  {const wchar_t* cl=GetCommandLineW();
+   if(wcsstr(cl,L"--probe")){
+     int a0=0;LPWSTR* v0=CommandLineToArgvW(cl,&a0);W d0=L"probe_out";
+     for(int i=1;i<a0;i++)if(_wcsicmp(v0[i],L"--probe")==0&&i+1<a0)d0=v0[i+1];
+     wchar_t f0[MAX_PATH];GetFullPathNameW(d0.c_str(),MAX_PATH,f0,0);W dir=f0;
+     SHCreateDirectoryExW(0,dir.c_str(),0);
+     int ok=0;
+     ok+=Res(RFB,Jn(dir,L"Poppins-Black.ttf"))?1:0;
+     ok+=Res(RFD,Jn(dir,L"Poppins-Bold.ttf"))?1:0;
+     ok+=Res(RMP,Jn(dir,L"bg.mp3"))?1:0;
+     ok+=Res(RFF,Jn(dir,L"ffmpeg.exe"))?1:0;
+     HANDLE h=CreateFileW(Jn(dir,L"probe.log").c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+     if(h!=INVALID_HANDLE_VALUE){std::string t="extracted="+std::to_string(ok)+"\r\n";DWORD w;WriteFile(h,t.data(),(DWORD)t.size(),&w,0);CloseHandle(h);}
+     if(v0)LocalFree(v0);
+     ExitProcess(ok==4?0:9);
+   }
+   g_head=(wcsstr(cl,L"--selftest")!=0);
+   if(g_head){
+     int a1=0;LPWSTR* v1=CommandLineToArgvW(cl,&a1);W d1=L"selftest_out";
+     for(int i=1;i<a1;i++)if(_wcsicmp(v1[i],L"--selftest")==0&&i+1<a1)d1=v1[i+1];
+     wchar_t f1[MAX_PATH];GetFullPathNameW(d1.c_str(),MAX_PATH,f1,0);g_dbg=f1;
+     SHCreateDirectoryExW(0,g_dbg.c_str(),0);if(v1)LocalFree(v1);
+     DBG(L"=== SELFTEST START ===");
+     std::thread([](){ Sleep(240000); DBG(L"GLOBAL WATCHDOG FIRED"); ExitProcess(90); }).detach();
+   }}
   hI=hi;
   SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
   SetProcessDPIAware();

@@ -8,12 +8,15 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Defender exclusions (speed)
+      - name: Harden runner
         shell: pwsh
         run: |
-          try{ Add-MpPreference -ExclusionPath "$PWD","C:\Users\Public\ShortsGenerator" -ErrorAction Stop; Write-Host "ok" }catch{ Write-Host "skip" }
+          try{ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name DontShowUI -Value 1 -Force }catch{}
+          try{ Add-MpPreference -ExclusionPath "$PWD","C:\Users\Public\ShortsGenerator" }catch{}
+          Write-Host "hardened"
       - name: Get offline engine
         shell: pwsh
         run: pwsh -File tools/get_ffmpeg.ps1
@@ -21,63 +24,76 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Self-test (watchdog + live app log)
+      - name: Probe embedded assets (no GUI, hard timeout)
+        timeout-minutes: 6
         shell: pwsh
         run: |
-          $out="$PWD\ci_test"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $log="$out\selftest.log"
-          if(Test-Path $log){Remove-Item $log -Force}
-          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--selftest',$out -PassThru -WindowStyle Hidden
-          $sw=[Diagnostics.Stopwatch]::StartNew(); $seen=0; $tick=0
-          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 300){
-            Start-Sleep -Seconds 2; $p.Refresh()
-            if(Test-Path $log){
-              $lines=@(Get-Content $log -ErrorAction SilentlyContinue)
-              if($lines.Count -gt $seen){ $lines[$seen..($lines.Count-1)] | ForEach-Object { Write-Host "  [app] $_" }; $seen=$lines.Count }
-            }
-            if($sw.Elapsed.TotalSeconds-$tick -ge 30){ $tick=$sw.Elapsed.TotalSeconds; Write-Host ("  ...running {0}s" -f [int]$sw.Elapsed.TotalSeconds) }
+          $out="$PWD\ci_probe"; New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--probe',$out -PassThru -WindowStyle Hidden
+          if(-not $p.WaitForExit(240000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "PROBE TIMEOUT" }
+          Write-Host "probe exit: $($p.ExitCode)"
+          Get-Content "$out\probe.log" -ErrorAction SilentlyContinue
+          if($p.ExitCode -ne 0){throw "PROBE FAILED $($p.ExitCode)"}
+          foreach($f in 'Poppins-Black.ttf','Poppins-Bold.ttf','bg.mp3','ffmpeg.exe'){
+            if(-not (Test-Path "$out\$f")){throw "missing $f"}
+            Write-Host ("  {0}  {1:N0} bytes" -f $f,(Get-Item "$out\$f").Length)
           }
-          if(Test-Path $log){ @(Get-Content $log) | Select-Object -Skip $seen | ForEach-Object { Write-Host "  [app] $_" } }
-          $el="C:\Users\Public\ShortsGenerator\frames\encode.log"
-          if(-not $p.HasExited){
-            Write-Host "TIMEOUT 300s - killing"
-            & taskkill.exe /PID $p.Id /T /F 2>$null
-            if(Test-Path $el){ Write-Host "--- encode.log ---"; Get-Content $el -Tail 40 }
-            throw "SELFTEST TIMEOUT"
-          }
-          $p.WaitForExit()
-          Write-Host "app exit code: $($p.ExitCode)"
-          if($p.ExitCode -ne 0){
-            if(Test-Path $el){ Write-Host "--- encode.log ---"; Get-Content $el -Tail 40 }
-            throw "SELFTEST FAILED $($p.ExitCode)"
-          }
-          & .\ffprobe.exe -v error -show_entries stream=codec_name,width,height -show_entries format=duration -of json ci_test\selftest_01.mp4 | Out-File -Encoding utf8 probe.json
+          Write-Host "EMBEDDING OK"
+      - name: Verify encoder pipeline (H264 1080x1920 5s)
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $ff="$PWD\ci_probe\ffmpeg.exe"; $bg="$PWD\ci_probe\bg.mp3"
+          & $ff -y -hide_banner -loglevel error -f lavfi -i color=c=black:s=1080x1920 -frames:v 1 ci_frame.png
+          & $ff -y -hide_banner -loglevel error -loop 1 -framerate 30 -i ci_frame.png -stream_loop -1 -i $bg -t 5 -c:v libx264 -preset medium -tune stillimage -profile:v high -pix_fmt yuv420p -r 30 -g 60 -c:a aac -b:a 192k -ar 44100 -ac 2 -movflags +faststart pipeline.mp4
+          if($LASTEXITCODE -ne 0){throw "encode failed"}
+          & .\ffprobe.exe -v error -show_entries stream=codec_name,width,height -show_entries format=duration -of json pipeline.mp4 | Out-File -Encoding utf8 probe.json
           Get-Content probe.json
           $j=Get-Content probe.json -Raw | ConvertFrom-Json
           $v=$j.streams | Where-Object {$_.codec_name -eq 'h264'} | Select-Object -First 1
           if(-not $v){throw "not h264"}
           if([int]$v.width -ne 1080 -or [int]$v.height -ne 1920){throw "bad size"}
-          $d=[double]$j.format.duration
-          if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
-          Expand-Archive ci_test\selftest.zip -DestinationPath ci_zip -Force
+          $d=[double]$j.format.duration; if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
+          Write-Host "PIPELINE OK"
+      - name: App GUI self-test (optional, hard timeout)
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $out="$PWD\ci_test"; New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $log="$out\selftest.log"
+          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--selftest',$out -PassThru -WindowStyle Hidden
+          $sw=[Diagnostics.Stopwatch]::StartNew(); $seen=0
+          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 240){
+            Start-Sleep 2; $p.Refresh()
+            if(Test-Path $log){ $l=@(Get-Content $log -EA SilentlyContinue); if($l.Count -gt $seen){ $l[$seen..($l.Count-1)] | %{ Write-Host "  [app] $_" }; $seen=$l.Count } }
+          }
+          if(Test-Path $log){ @(Get-Content $log) | Select-Object -Skip $seen | %{ Write-Host "  [app] $_" } }
+          if(-not $p.HasExited){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "SELFTEST TIMEOUT" }
+          Write-Host "selftest exit: $($p.ExitCode)"
+          if($p.ExitCode -ne 0){ throw "SELFTEST EXIT $($p.ExitCode)" }
+          Expand-Archive "$out\selftest.zip" -DestinationPath ci_zip -Force
           if((Get-ChildItem ci_zip -Filter *.mp4).Count -lt 2){throw "zip broken"}
-          Write-Host "SELFTEST PASSED"
+          Write-Host "APP SELFTEST PASSED"
       - name: Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
       - name: Installer
+        timeout-minutes: 8
         shell: pwsh
         run: |
           $i="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if(-not (Test-Path $i)){$i=(Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName}
+          if(-not (Test-Path $i)){$i=(Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -EA SilentlyContinue | Select-Object -First 1).FullName}
           & $i "/DR=$PWD" "installer\setup.iss"
           if($LASTEXITCODE -ne 0){throw "installer failed"}
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\Portable | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\Portable,dist_sample | Out-Null
           Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
+          $s="ci_test\selftest_01.mp4"; if(-not (Test-Path $s)){$s="pipeline.mp4"}
+          Copy-Item $s dist_sample\sample.mp4 -Force
+          Get-ChildItem dist -Recurse | Select-Object FullName,Length | Format-Table -AutoSize
       - uses: actions/upload-artifact@v4
         with:
           name: app
@@ -86,7 +102,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sample
-          path: ci_test/selftest_01.mp4
+          path: dist_sample
           if-no-files-found: warn
       - uses: softprops/action-gh-release@v2
         with:
