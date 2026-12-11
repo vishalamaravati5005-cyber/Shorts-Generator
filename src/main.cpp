@@ -24,7 +24,7 @@
 #include <cwctype>
 #include "font_black.h"
 #include "font_bold.h"
-#include "font_data.h"
+
 #include <gdiplus.h>
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"comctl32.lib")
