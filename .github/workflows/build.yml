@@ -10,6 +10,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Defender exclusions (speed)
+        shell: pwsh
+        run: |
+          try{ Add-MpPreference -ExclusionPath "$PWD","C:\Users\Public\ShortsGenerator" -ErrorAction Stop; Write-Host "ok" }catch{ Write-Host "skip" }
       - name: Get offline engine
         shell: pwsh
         run: pwsh -File tools/get_ffmpeg.ps1
@@ -17,12 +21,37 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Self-test (render + H264 + zip)
+      - name: Self-test (watchdog + live app log)
         shell: pwsh
         run: |
-          $p=Start-Process "build\Release\ShortsGenerator.exe" -ArgumentList '--selftest','ci_test' -Wait -PassThru -WindowStyle Hidden
-          Get-Content ci_test\selftest.log -ErrorAction SilentlyContinue
-          if($p.ExitCode -ne 0){throw "SELFTEST FAILED $($p.ExitCode)"}
+          $out="$PWD\ci_test"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $log="$out\selftest.log"
+          if(Test-Path $log){Remove-Item $log -Force}
+          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--selftest',$out -PassThru -WindowStyle Hidden
+          $sw=[Diagnostics.Stopwatch]::StartNew(); $seen=0; $tick=0
+          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 300){
+            Start-Sleep -Seconds 2; $p.Refresh()
+            if(Test-Path $log){
+              $lines=@(Get-Content $log -ErrorAction SilentlyContinue)
+              if($lines.Count -gt $seen){ $lines[$seen..($lines.Count-1)] | ForEach-Object { Write-Host "  [app] $_" }; $seen=$lines.Count }
+            }
+            if($sw.Elapsed.TotalSeconds-$tick -ge 30){ $tick=$sw.Elapsed.TotalSeconds; Write-Host ("  ...running {0}s" -f [int]$sw.Elapsed.TotalSeconds) }
+          }
+          if(Test-Path $log){ @(Get-Content $log) | Select-Object -Skip $seen | ForEach-Object { Write-Host "  [app] $_" } }
+          $el="C:\Users\Public\ShortsGenerator\frames\encode.log"
+          if(-not $p.HasExited){
+            Write-Host "TIMEOUT 300s - killing"
+            & taskkill.exe /PID $p.Id /T /F 2>$null
+            if(Test-Path $el){ Write-Host "--- encode.log ---"; Get-Content $el -Tail 40 }
+            throw "SELFTEST TIMEOUT"
+          }
+          $p.WaitForExit()
+          Write-Host "app exit code: $($p.ExitCode)"
+          if($p.ExitCode -ne 0){
+            if(Test-Path $el){ Write-Host "--- encode.log ---"; Get-Content $el -Tail 40 }
+            throw "SELFTEST FAILED $($p.ExitCode)"
+          }
           & .\ffprobe.exe -v error -show_entries stream=codec_name,width,height -show_entries format=duration -of json ci_test\selftest_01.mp4 | Out-File -Encoding utf8 probe.json
           Get-Content probe.json
           $j=Get-Content probe.json -Raw | ConvertFrom-Json
