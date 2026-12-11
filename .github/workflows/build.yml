@@ -11,19 +11,21 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Get ffmpeg + fonts
+      - name: Get ffmpeg + bg.mp3
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path assets | Out-Null
-          Write-Host "Downloading ffmpeg..."
-          curl.exe -L --retry 3 -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          7z x ff.zip -offx -y | Out-Null
-          $e=Get-ChildItem ffx -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          Copy-Item $e.FullName assets/ffmpeg.exe -Force
-          $p=Get-ChildItem ffx -Recurse -Filter ffprobe.exe | Select-Object -First 1
-          if($p){Copy-Item $p.FullName ffprobe.exe -Force}
-          Remove-Item ff.zip -Force; Remove-Item ffx -Recurse -Force
-          Write-Host "ffmpeg: $((Get-Item assets/ffmpeg.exe).Length / 1MB) MB"
+          if(-not (Test-Path assets/ffmpeg.exe)){
+            Write-Host "Downloading ffmpeg..."
+            curl.exe -L --retry 3 -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+            if($LASTEXITCODE -ne 0){throw "ffmpeg download failed"}
+            7z x ff.zip -offx -y | Out-Null
+            $e=Get-ChildItem ffx -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+            Copy-Item $e.FullName assets/ffmpeg.exe -Force
+            $p=Get-ChildItem ffx -Recurse -Filter ffprobe.exe | Select-Object -First 1
+            if($p){Copy-Item $p.FullName ffprobe.exe -Force}
+            Remove-Item ff.zip -Force; Remove-Item ffx -Recurse -Force
+          }
           if(-not (Test-Path assets/bg.mp3)){
             & assets/ffmpeg.exe -y -hide_banner -loglevel error -f lavfi -i "anullsrc=r=44100:cl=stereo" -t 5 -c:a libmp3lame -b:a 192k assets/bg.mp3
           }
@@ -32,11 +34,11 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Verify exe exists
+      - name: Verify exe
         shell: pwsh
         run: |
-          if(-not (Test-Path build/Release/ShortsGenerator.exe)){throw "BUILD FAILED - no exe"}
-          Write-Host "exe size: $((Get-Item build/Release/ShortsGenerator.exe).Length / 1MB) MB"
+          if(-not (Test-Path build/Release/ShortsGenerator.exe)){throw "BUILD FAILED"}
+          Write-Host "exe: $([math]::Round((Get-Item build/Release/ShortsGenerator.exe).Length/1MB,2)) MB"
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
@@ -49,15 +51,11 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          # Installer is already at dist\Installer\ShortsGenerator-Setup.exe (from ISCC)
-          # Just need to create Portable folder and copy exe
           New-Item -ItemType Directory -Force -Path dist\Portable | Out-Null
           Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
-          # Verify both exist
           if(-not (Test-Path dist\Portable\ShortsGenerator.exe)){throw "portable missing"}
           if(-not (Test-Path dist\Installer\ShortsGenerator-Setup.exe)){throw "installer missing"}
-          Write-Host "=== FINAL PACKAGES ==="
-          Get-ChildItem dist -Recurse | Select-Object FullName, @{N='MB';E={[math]::Round($_.Length/1MB,2)}}
+          Get-ChildItem dist -Recurse | Select-Object FullName,@{N='MB';E={[math]::Round($_.Length/1MB,2)}}
       - uses: actions/upload-artifact@v4
         with:
           name: app

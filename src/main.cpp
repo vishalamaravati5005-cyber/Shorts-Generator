@@ -22,6 +22,8 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include "font_black.h"
+#include "font_bold.h"
 #include "font_data.h"
 #include <gdiplus.h>
 #pragma comment(lib,"gdiplus.lib")
@@ -408,12 +410,12 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR,int ns){
     wchar_t f0[MAX_PATH];GetFullPathNameW(d0.c_str(),MAX_PATH,f0,0);W dir=f0;
     SHCreateDirectoryExW(0,dir.c_str(),0);
     int ok=0;
-    ok+=Res(RFB,Jn(dir,L"Poppins-Black.ttf"))?1:0;
-    ok+=Res(RFD,Jn(dir,L"Poppins-Bold.ttf"))?1:0;
+    ok+=(FONT_BLACK_SIZE>1000)?1:0;
+    ok+=(FONT_BOLD_SIZE>1000)?1:0;
     ok+=Res(RMP,Jn(dir,L"bg.mp3"))?1:0;
     ok+=Res(RFF,Jn(dir,L"ffmpeg.exe"))?1:0;
     HANDLE h=CreateFileW(Jn(dir,L"probe.log").c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
-    if(h!=INVALID_HANDLE_VALUE){std::string t="extracted="+std::to_string(ok)+"\r\n";DWORD w;WriteFile(h,t.data(),(DWORD)t.size(),&w,0);CloseHandle(h);}
+    if(h!=INVALID_HANDLE_VALUE){std::string t="fonts=embedded,extracted="+std::to_string(ok)+"\r\n";DWORD w;WriteFile(h,t.data(),(DWORD)t.size(),&w,0);CloseHandle(h);}
     if(v0)LocalFree(v0);
     ExitProcess(ok==4?0:9);
   }
