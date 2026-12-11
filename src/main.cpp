@@ -1,5 +1,9 @@
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -18,7 +22,6 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
-using std::min; using std::max;
 #include <gdiplus.h>
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -27,13 +30,6 @@ using std::min; using std::max;
 #pragma comment(lib,"ole32.lib")
 using namespace Gdiplus;
 typedef std::wstring W; typedef std::vector<W> VW;
-static std::string U8(const W& w);
-static bool g_head=false; static W g_dbg;
-static void DBG(const W& m){ if(g_dbg.empty())return;
-  W p=g_dbg+L"\\selftest.log";
-  HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
-  if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
-  std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
 #define ICO 101
 #define RFB 201
 #define RFD 202
@@ -57,6 +53,13 @@ static W dBase,dAst,dFrm,dOut,dSes,pFF,pMP3,pFB,pFD;
 static std::atomic<bool> ready(false),running(false),cancel(false),alive(false);
 static VW vids; static W st1=L"Preparing offline engine...",st2=L"1080x1920 | 5 seconds | H.264 (AVC) + AAC | fully offline",err1;
 static int tot=0,done=0; static float tgt=0,shw=0,sc=1;
+static bool g_head=false; static W g_dbg;
+static std::string U8(const W&w){if(w.empty())return "";int n=WideCharToMultiByte(CP_UTF8,0,w.c_str(),(int)w.size(),0,0,0,0);std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.c_str(),(int)w.size(),&s[0],n,0,0);return s;}
+static void DBG(const W& m){ if(g_dbg.empty())return;
+  W p=g_dbg+L"\\selftest.log";
+  HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+  if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
+  std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
 static int S(int v){return (int)(v*sc+.5f);} static float Sc(float v){return v*sc;}
 static W Jn(const W&a,const W&b){if(a.empty())return b; if(a.back()==L'\\'||a.back()==L'/')return a+b; return a+L"\\"+b;}
 static bool Fex(const W&p){DWORD a=GetFileAttributesW(p.c_str());return a!=INVALID_FILE_ATTRIBUTES&&!(a&FILE_ATTRIBUTE_DIRECTORY);}
@@ -64,7 +67,6 @@ static long long Fsz(const W&p){WIN32_FILE_ATTRIBUTE_DATA d;if(!GetFileAttribute
 static bool Md(const W&p){int r=SHCreateDirectoryExW(0,p.c_str(),0);return r==ERROR_SUCCESS||r==ERROR_ALREADY_EXISTS||r==ERROR_FILE_EXISTS;}
 static W Trm(const W&s){size_t a=0,b=s.size();while(a<b&&iswspace(s[a]))++a;while(b>a&&iswspace(s[b-1]))--b;return s.substr(a,b-a);}
 static VW Lns(const W&s){VW o;W c;for(wchar_t ch:s){if(ch==L'\n'){W t=Trm(c);if(!t.empty())o.push_back(t);c.clear();}else if(ch!=L'\r')c.push_back(ch);}W t=Trm(c);if(!t.empty())o.push_back(t);return o;}
-static std::string U8(const W&w){if(w.empty())return "";int n=WideCharToMultiByte(CP_UTF8,0,w.c_str(),(int)w.size(),0,0,0,0);std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.c_str(),(int)w.size(),&s[0],n,0,0);return s;}
 static W Bnm(const W&p){size_t i=p.find_last_of(L"\\/");return i==W::npos?p:p.substr(i+1);}
 static W Shp(const W&p){wchar_t b[1024];DWORD n=GetShortPathNameW(p.c_str(),b,1024);return (n>0&&n<1024)?W(b,n):p;}
 static W Pad(int v,int w){W s=std::to_wstring(v);while((int)s.size()<w)s=L"0"+s;return s;}
@@ -90,8 +92,8 @@ static void Paths(){
   Md(dAst);Md(dFrm);Md(dOut);
   pFF=Jn(dAst,L"ffmpeg.exe");pMP3=Jn(dAst,L"bg.mp3");pFB=Jn(dAst,L"Poppins-Black.ttf");pFD=Jn(dAst,L"Poppins-Bold.ttf");}
 static bool Fonts(){
-  {Status s1=fcB.AddFontFile(pFB.c_str());DBG(L"AddFontFile black="+std::to_wstring((int)s1));if(s1!=Ok)return false;}
-  {Status s2=fcD.AddFontFile(pFD.c_str());DBG(L"AddFontFile bold="+std::to_wstring((int)s2));if(s2!=Ok)return false;}
+  Status s1=fcB.AddFontFile(pFB.c_str());DBG(L"AddFontFile black="+std::to_wstring((int)s1));if(s1!=Ok)return false;
+  Status s2=fcD.AddFontFile(pFD.c_str());DBG(L"AddFontFile bold="+std::to_wstring((int)s2));if(s2!=Ok)return false;
   FontFamily* a=new FontFamily[1];INT n=0;if(fcB.GetFamilies(1,a,&n)!=Ok||n<1)return false;fB=&a[0];
   FontFamily* b=new FontFamily[1];n=0;if(fcD.GetFamilies(1,b,&n)!=Ok||n<1)return false;fD=&b[0];
   AddFontResourceExW(pFD.c_str(),FR_PRIVATE,0);WCHAR nm[64]=L"Poppins";fD->GetFamilyName(nm);
@@ -104,7 +106,7 @@ static float Fit(Graphics& g,FontFamily* fm,const W& t,float mw,float mh,bool wr
   StringFormat* f=bs->Clone();
   if(!wrap)f->SetFormatFlags(StringFormatFlagsNoWrap|StringFormatFlagsNoClip);
   float lo=3,hi=wrap?220.f:400.f,best=lo;
-  for(int i=0;i<20;i++){float mid=(lo+hi)*.5f;Font fnt(fm,mid,FontStyleRegular,UnitPixel);
+  for(int i=0;i<18;i++){float mid=(lo+hi)*.5f;Font fnt(fm,mid,FontStyleRegular,UnitPixel);
     SizeF area(wrap?mw:100000.f,100000.f),need(0,0);
     g.MeasureString(t.c_str(),-1,&fnt,area,f,&need);
     if(need.Width<=mw+.5f&&need.Height<=mh){best=mid;lo=mid;}else hi=mid;}
@@ -132,20 +134,23 @@ static bool Run(const W& cmd,const W& logp,DWORD& code,std::atomic<bool>* cx){
   SECURITY_ATTRIBUTES sa;sa.nLength=sizeof(sa);sa.lpSecurityDescriptor=0;sa.bInheritHandle=TRUE;
   HANDLE hl=CreateFileW(logp.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
   if(hl==INVALID_HANDLE_VALUE)hl=0;
-  STARTUPINFOW si;ZeroMemory(&si,sizeof(si));si.cb=sizeof(si);HANDLE hn=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,0);
+  HANDLE hn=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,0);
+  STARTUPINFOW si;ZeroMemory(&si,sizeof(si));si.cb=sizeof(si);
   si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=hl;si.hStdError=hl;si.hStdInput=(hn==INVALID_HANDLE_VALUE)?0:hn;
   PROCESS_INFORMATION pi;ZeroMemory(&pi,sizeof(pi));
   std::vector<wchar_t> buf(cmd.begin(),cmd.end());buf.push_back(0);
   BOOL ok=CreateProcessW(0,buf.data(),0,0,TRUE,CREATE_NO_WINDOW,0,dBase.c_str(),&si,&pi);
   if(hl)CloseHandle(hl);if(hn!=INVALID_HANDLE_VALUE)CloseHandle(hn);
-  if(!ok){DBG(L"CreateProcess FAILED err="+std::to_wstring(GetLastError()));return false;}CloseHandle(pi.hThread);
-  DBG(L"encoder launched, waiting (max 180s)");
+  if(!ok){DBG(L"CreateProcess FAILED err="+std::to_wstring(GetLastError()));return false;}
+  CloseHandle(pi.hThread);
+  DBG(L"encoder launched (watchdog 180s)");
   ULONGLONG t0=GetTickCount64();
-  for(;;){DWORD w=WaitForSingleObject(pi.hProcess,200);if(w==WAIT_OBJECT_0||w==WAIT_FAILED)break;
+  for(;;){DWORD w=WaitForSingleObject(pi.hProcess,200);
+    if(w==WAIT_OBJECT_0||w==WAIT_FAILED)break;
     if(cx&&cx->load()){DBG(L"cancel -> kill");TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,3000);break;}
     if(GetTickCount64()-t0>180000ULL){DBG(L"TIMEOUT -> kill encoder");TerminateProcess(pi.hProcess,1);WaitForSingleObject(pi.hProcess,3000);break;}}
-  DBG(L"encoder finished");
-  GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);return true;}
+  GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
+  DBG(L"encoder exit="+std::to_wstring(code));return true;}
 static W Tail(const W& p){HANDLE h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
   if(h==INVALID_HANDLE_VALUE)return L"";DWORD sz=GetFileSize(h,0);if(sz>32768)SetFilePointer(h,(LONG)(sz-32768),0,FILE_BEGIN);
   std::string s;char b[4096];DWORD rd=0;while(ReadFile(h,b,sizeof(b),&rd,0)&&rd)s.append(b,rd);CloseHandle(h);
@@ -169,7 +174,7 @@ static bool Enc(const W& png,const W& out,W& err,std::atomic<bool>* cx){
 static uint32_t CT[256];static bool CI=false;
 static void IC(){for(uint32_t i=0;i<256;i++){uint32_t c=i;for(int k=0;k<8;k++)c=(c&1)?(0xEDB88320u^(c>>1)):(c>>1);CT[i]=c;}CI=true;}
 static bool WA(HANDLE h,const void* d,size_t n){const BYTE* p=(const BYTE*)d;
-  while(n){DWORD c=(DWORD)min<size_t>(n,1u<<20),w=0;if(!WriteFile(h,p,c,&w,0)||!w)return false;p+=w;n-=w;}return true;}
+  while(n){DWORD c=(DWORD)std::min<size_t>(n,1u<<20),w=0;if(!WriteFile(h,p,c,&w,0)||!w)return false;p+=w;n-=w;}return true;}
 static bool Zip(const VW& fs,const W& zp,W& err){
   if(!CI)IC();
   HANDLE h=CreateFileW(zp.c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
@@ -292,10 +297,10 @@ static void Work(VW ls){
   tot=(int)ls.size();done=0;tgt=0;err1.clear();bool bad=false;int made=0;
   for(int i=0;i<(int)ls.size();i++){
     if(cancel.load())break;
-    Stat(L"Rendering video "+std::to_wstring(i+1)+L" of "+std::to_wstring(tot)+L" ...",ls[i].substr(0,min<size_t>(110,ls[i].size())));
+    Stat(L"Rendering video "+std::to_wstring(i+1)+L" of "+std::to_wstring(tot)+L" ...",ls[i].substr(0,std::min<size_t>(110,ls[i].size())));
     tgt=(i+.30f)/tot;PostMessageW(hM,UM_P,0,0);
     W png=Jn(dFrm,L"frame_"+Pad(i+1,4)+L".png"),e;
-    DBG(L"render "+std::to_wstring(i+1));if(!Frm(ls[i],png,e)){err1=e;bad=true;break;}
+    if(!Frm(ls[i],png,e)){err1=e;bad=true;break;}
     Stat(L"Encoding H.264 video "+std::to_wstring(i+1)+L" of "+std::to_wstring(tot)+L" ...",L"1080x1920 - 5s - 30fps - AAC 192k");
     tgt=(i+.60f)/tot;PostMessageW(hM,UM_P,0,0);
     W out=Jn(Shp(dir),Pad(i+1,3)+L"_"+Slug(ls[i])+L".mp4");
@@ -327,22 +332,25 @@ static void Save(HWND hw){
   else{Stat(L"ZIP saved ("+std::to_wstring(v.size())+L" videos).",fn);
        MessageBoxW(hw,(L"Saved "+std::to_wstring(v.size())+L" videos to:\n"+W(fn)).c_str(),TITLE,MB_ICONINFORMATION);}
   InvalidateRect(hw,0,FALSE);}
-static void Log(const W& dir,const W& msg){W p=Jn(dir,L"selftest.log");
-  HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
-  if(h!=INVALID_HANDLE_VALUE){std::string s=U8(msg)+"\r\n";DWORD w;WriteFile(h,s.data(),(DWORD)s.size(),&w,0);CloseHandle(h);}}
 static int SelfTest(const W& dirIn){
   wchar_t fb[MAX_PATH];GetFullPathNameW(dirIn.c_str(),MAX_PATH,fb,0);W dir=fb;
-  Md(dir);g_dbg=dir;Log(dir,L"selftest start");DBG(L"extracting ffmpeg...");
-  if(!Res(RFF,pFF)){Log(dir,L"FAIL ffmpeg");return 2;}DBG(L"ffmpeg ready");DBG(L"ffmpeg ready");
+  Md(dir);g_dbg=dir;DBG(L"=== SELFTEST START ===");
+  if(!Res(RFF,pFF)){DBG(L"FAIL ffmpeg extract");return 2;}
+  DBG(L"ffmpeg ready");
   W lng;for(int i=0;i<40;i++)lng+=L"Lord, thank You for this day, guide my steps and fill my heart with peace. ";
   VW ls={L"Lord, guide my steps today and fill my heart with peace.",Trm(lng)},outs;
-  for(int i=0;i<2;i++){W e,png=Jn(dir,L"f"+Pad(i+1,2)+L".png");
-    DBG(L"render "+std::to_wstring(i+1));DBG(L"render "+std::to_wstring(i+1));if(!Frm(ls[i],png,e)){Log(dir,L"FAIL render: "+e);return 3;}DBG(L"render ok");
+  for(int i=0;i<2;i++){
+    W e,png=Jn(dir,L"f"+Pad(i+1,2)+L".png");
+    DBG(L"render "+std::to_wstring(i+1));
+    if(!Frm(ls[i],png,e)){DBG(L"FAIL render: "+e);return 3;}
+    DBG(L"render ok");
     W out=Jn(Shp(dir),L"selftest_"+Pad(i+1,2)+L".mp4");
-    DBG(L"encode "+std::to_wstring(i+1));DBG(L"encode "+std::to_wstring(i+1));if(!Enc(png,out,e,0)){Log(dir,L"FAIL encode: "+e);return 4;}DBG(L"encode ok");
-    outs.push_back(out);DeleteFileW(png.c_str());Log(dir,L"ok "+Bnm(out));}
-  W e;if(!Zip(outs,Jn(dir,L"selftest.zip"),e)){Log(dir,L"FAIL zip: "+e);return 5;}
-  Log(dir,L"OK");return 0;}
+    DBG(L"encode "+std::to_wstring(i+1));
+    if(!Enc(png,out,e,0)){DBG(L"FAIL encode: "+e);return 4;}
+    DBG(L"encode ok "+Bnm(out));
+    outs.push_back(out);DeleteFileW(png.c_str());}
+  W e;if(!Zip(outs,Jn(dir,L"selftest.zip"),e)){DBG(L"FAIL zip: "+e);return 5;}
+  DBG(L"OK");return 0;}
 static LRESULT CALLBACK WP(HWND hw,UINT ms,WPARAM wp,LPARAM lp){
   switch(ms){
   case WM_CREATE:
@@ -385,56 +393,48 @@ static LRESULT CALLBACK WP(HWND hw,UINT ms,WPARAM wp,LPARAM lp){
   case WM_DESTROY:KillTimer(hw,1);PostQuitMessage(0);return 0;}
   return DefWindowProcW(hw,ms,wp,lp);}
 int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR,int ns){
-  /* SG_PATCH_V2 */ hI=hi;
-  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
-  {const wchar_t* cl=GetCommandLineW();
-   if(wcsstr(cl,L"--probe")){
-     int a0=0;LPWSTR* v0=CommandLineToArgvW(cl,&a0);W d0=L"probe_out";
-     for(int i=1;i<a0;i++)if(_wcsicmp(v0[i],L"--probe")==0&&i+1<a0)d0=v0[i+1];
-     wchar_t f0[MAX_PATH];GetFullPathNameW(d0.c_str(),MAX_PATH,f0,0);W dir=f0;
-     SHCreateDirectoryExW(0,dir.c_str(),0);
-     int ok=0;
-     ok+=Res(RFB,Jn(dir,L"Poppins-Black.ttf"))?1:0;
-     ok+=Res(RFD,Jn(dir,L"Poppins-Bold.ttf"))?1:0;
-     ok+=Res(RMP,Jn(dir,L"bg.mp3"))?1:0;
-     ok+=Res(RFF,Jn(dir,L"ffmpeg.exe"))?1:0;
-     HANDLE h=CreateFileW(Jn(dir,L"probe.log").c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
-     if(h!=INVALID_HANDLE_VALUE){std::string t="extracted="+std::to_string(ok)+"\r\n";DWORD w;WriteFile(h,t.data(),(DWORD)t.size(),&w,0);CloseHandle(h);}
-     if(v0)LocalFree(v0);
-     ExitProcess(ok==4?0:9);
-   }
-   g_head=(wcsstr(cl,L"--selftest")!=0);
-   if(g_head){
-     int a1=0;LPWSTR* v1=CommandLineToArgvW(cl,&a1);W d1=L"selftest_out";
-     for(int i=1;i<a1;i++)if(_wcsicmp(v1[i],L"--selftest")==0&&i+1<a1)d1=v1[i+1];
-     wchar_t f1[MAX_PATH];GetFullPathNameW(d1.c_str(),MAX_PATH,f1,0);g_dbg=f1;
-     SHCreateDirectoryExW(0,g_dbg.c_str(),0);if(v1)LocalFree(v1);
-     DBG(L"=== SELFTEST START ===");
-     std::thread([](){ Sleep(240000); DBG(L"GLOBAL WATCHDOG FIRED"); ExitProcess(90); }).detach();
-   }}
   hI=hi;
   SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+  const wchar_t* cl=GetCommandLineW();
+  if(wcsstr(cl,L"--probe")){
+    int a0=0;LPWSTR* v0=CommandLineToArgvW(cl,&a0);W d0=L"probe_out";
+    for(int i=1;i<a0;i++)if(_wcsicmp(v0[i],L"--probe")==0&&i+1<a0)d0=v0[i+1];
+    wchar_t f0[MAX_PATH];GetFullPathNameW(d0.c_str(),MAX_PATH,f0,0);W dir=f0;
+    SHCreateDirectoryExW(0,dir.c_str(),0);
+    int ok=0;
+    ok+=Res(RFB,Jn(dir,L"Poppins-Black.ttf"))?1:0;
+    ok+=Res(RFD,Jn(dir,L"Poppins-Bold.ttf"))?1:0;
+    ok+=Res(RMP,Jn(dir,L"bg.mp3"))?1:0;
+    ok+=Res(RFF,Jn(dir,L"ffmpeg.exe"))?1:0;
+    HANDLE h=CreateFileW(Jn(dir,L"probe.log").c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
+    if(h!=INVALID_HANDLE_VALUE){std::string t="extracted="+std::to_string(ok)+"\r\n";DWORD w;WriteFile(h,t.data(),(DWORD)t.size(),&w,0);CloseHandle(h);}
+    if(v0)LocalFree(v0);
+    ExitProcess(ok==4?0:9);
+  }
+  g_head=(wcsstr(cl,L"--selftest")!=0);
+  if(g_head){
+    int a1=0;LPWSTR* v1=CommandLineToArgvW(cl,&a1);W d1=L"selftest_out";
+    for(int i=1;i<a1;i++)if(_wcsicmp(v1[i],L"--selftest")==0&&i+1<a1)d1=v1[i+1];
+    wchar_t f1[MAX_PATH];GetFullPathNameW(d1.c_str(),MAX_PATH,f1,0);g_dbg=f1;
+    SHCreateDirectoryExW(0,g_dbg.c_str(),0);if(v1)LocalFree(v1);
+    DBG(L"=== HEADLESS MODE ===");
+    std::thread([](){ Sleep(240000); DBG(L"GLOBAL WATCHDOG FIRED"); ExitProcess(90); }).detach();
+  }
   SetProcessDPIAware();
-  g_head=(wcsstr(GetCommandLineW(),L"--selftest")!=0);
-  if(g_head){int a0=0;LPWSTR* v0=CommandLineToArgvW(GetCommandLineW(),&a0);W d0=L"selftest_out";
-    for(int i=1;i<a0;i++)if(_wcsicmp(v0[i],L"--selftest")==0&&i+1<a0)d0=v0[i+1];
-    wchar_t f0[MAX_PATH];GetFullPathNameW(d0.c_str(),MAX_PATH,f0,0);g_dbg=f0;
-    SHCreateDirectoryExW(0,g_dbg.c_str(),0);if(v0)LocalFree(v0);
-    DBG(L"=== SELFTEST START ===");}
   INITCOMMONCONTROLSEX ic;ic.dwSize=sizeof(ic);ic.dwICC=ICC_STANDARD_CLASSES;InitCommonControlsEx(&ic);
-  GdiplusStartupInput gsi;if(GdiplusStartup(&gT,&gsi,0)!=Ok)return 1;
+  GdiplusStartupInput gsi;if(GdiplusStartup(&gT,&gsi,0)!=Ok){DBG(L"GdiplusStartup FAILED");ExitProcess(1);}
   HDC s=GetDC(0);sc=GetDeviceCaps(s,LOGPIXELSX)/96.f;ReleaseDC(0,s);
   if(sc<1)sc=1;if(sc>3)sc=3;
   Paths();DBG(L"base="+dBase);
-  DBG(L"extract black="+std::to_wstring((int)Res(RFB,pFB)));
-  DBG(L"extract bold="+std::to_wstring((int)Res(RFD,pFD)));
-  DBG(L"extract mp3="+std::to_wstring((int)Res(RMP,pMP3)));
+  DBG(L"black="+std::to_wstring((int)Res(RFB,pFB)));
+  DBG(L"bold="+std::to_wstring((int)Res(RFD,pFD)));
+  DBG(L"mp3="+std::to_wstring((int)Res(RMP,pMP3)));
   if(!Fonts()){DBG(L"FONTS FAILED");if(!g_head)MessageBoxW(0,L"Cannot load bundled Poppins fonts.",TITLE,MB_ICONERROR);ExitProcess(1);}
   DBG(L"fonts loaded");
-  int ac=0;LPWSTR* av=CommandLineToArgvW(GetCommandLineW(),&ac);bool st=false;W sd=L"selftest_out";
+  int ac=0;LPWSTR* av=CommandLineToArgvW(cl,&ac);bool st=false;W sd=L"selftest_out";
   for(int i=1;i<ac;i++)if(_wcsicmp(av[i],L"--selftest")==0){st=true;if(i+1<ac)sd=av[i+1];}
-  if(st){int rc=SelfTest(sd);DBG(L"selftest rc="+std::to_wstring(rc));if(av)LocalFree(av);ExitProcess(rc);return rc;}
   if(av)LocalFree(av);
+  if(st){int rc=SelfTest(sd);DBG(L"rc="+std::to_wstring(rc));ExitProcess(rc);return rc;}
   WNDCLASSEXW wc;ZeroMemory(&wc,sizeof(wc));wc.cbSize=sizeof(wc);wc.style=CS_HREDRAW|CS_VREDRAW;
   wc.lpfnWndProc=WP;wc.hInstance=hi;wc.hCursor=LoadCursor(0,IDC_ARROW);
   wc.hIcon=(HICON)LoadImageW(hi,MAKEINTRESOURCEW(ICO),IMAGE_ICON,32,32,LR_DEFAULTCOLOR);
@@ -443,7 +443,8 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR,int ns){
   RECT r={0,0,S(1040),S(760)};AdjustWindowRectEx(&r,WS_OVERLAPPEDWINDOW,FALSE,0);
   HWND hw=CreateWindowExW(0,wc.lpszClassName,TITLE,WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,
                           r.right-r.left,r.bottom-r.top,0,0,hi,0);
-  if(!hw)return 1;ShowWindow(hw,ns);UpdateWindow(hw);
+  if(!hw)ExitProcess(1);
+  ShowWindow(hw,ns);UpdateWindow(hw);
   std::thread([](){bool ok=Res(RFF,pFF)&&Fex(pMP3);ready=ok;PostMessageW(hM,UM_R,ok?1:0,0);}).detach();
   MSG m;while(GetMessageW(&m,0,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}
   cancel=true;for(int i=0;i<60&&alive.load();i++)Sleep(50);
