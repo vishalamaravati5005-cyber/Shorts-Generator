@@ -34,13 +34,6 @@ static void DBG(const W& m){ if(g_dbg.empty())return;
   HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
   if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
   std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
-static std::string U8(const W& w);
-static bool g_head=false; static W g_dbg;
-static void DBG(const W& m){ if(g_dbg.empty())return;
-  W p=g_dbg+L"\\selftest.log";
-  HANDLE h=CreateFileW(p.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
-  if(h==INVALID_HANDLE_VALUE)return; SetFilePointer(h,0,0,FILE_END);
-  std::string s=U8(m)+"\r\n"; DWORD w; WriteFile(h,s.data(),(DWORD)s.size(),&w,0); CloseHandle(h);}
 #define ICO 101
 #define RFB 201
 #define RFD 202

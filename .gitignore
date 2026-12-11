@@ -1,8 +1,12 @@
 build/
 dist/
+dist_sample/
 ffx/
 ff.zip
 ffprobe.exe
 ci_test/
+ci_probe/
 ci_zip/
 probe.json
+*.png
+pipeline.mp4

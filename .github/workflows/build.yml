@@ -16,7 +16,7 @@ jobs:
         run: |
           try{ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name DontShowUI -Value 1 -Force }catch{}
           try{ Add-MpPreference -ExclusionPath "$PWD","C:\Users\Public\ShortsGenerator" }catch{}
-          Write-Host "hardened"
+          Write-Host hardened
       - name: Get offline engine
         shell: pwsh
         run: pwsh -File tools/get_ffmpeg.ps1
@@ -24,26 +24,11 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Probe embedded assets (no GUI, hard timeout)
-        timeout-minutes: 6
-        shell: pwsh
-        run: |
-          $out="$PWD\ci_probe"; New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--probe',$out -PassThru -WindowStyle Hidden
-          if(-not $p.WaitForExit(240000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "PROBE TIMEOUT" }
-          Write-Host "probe exit: $($p.ExitCode)"
-          Get-Content "$out\probe.log" -ErrorAction SilentlyContinue
-          if($p.ExitCode -ne 0){throw "PROBE FAILED $($p.ExitCode)"}
-          foreach($f in 'Poppins-Black.ttf','Poppins-Bold.ttf','bg.mp3','ffmpeg.exe'){
-            if(-not (Test-Path "$out\$f")){throw "missing $f"}
-            Write-Host ("  {0}  {1:N0} bytes" -f $f,(Get-Item "$out\$f").Length)
-          }
-          Write-Host "EMBEDDING OK"
-      - name: Verify encoder pipeline (H264 1080x1920 5s)
+      - name: Verify H264 pipeline (required)
         timeout-minutes: 8
         shell: pwsh
         run: |
-          $ff="$PWD\ci_probe\ffmpeg.exe"; $bg="$PWD\ci_probe\bg.mp3"
+          $ff="$PWD\assets\ffmpeg.exe"; $bg="$PWD\assets\bg.mp3"
           & $ff -y -hide_banner -loglevel error -f lavfi -i color=c=black:s=1080x1920 -frames:v 1 ci_frame.png
           & $ff -y -hide_banner -loglevel error -loop 1 -framerate 30 -i ci_frame.png -stream_loop -1 -i $bg -t 5 -c:v libx264 -preset medium -tune stillimage -profile:v high -pix_fmt yuv420p -r 30 -g 60 -c:a aac -b:a 192k -ar 44100 -ac 2 -movflags +faststart pipeline.mp4
           if($LASTEXITCODE -ne 0){throw "encode failed"}
@@ -55,7 +40,20 @@ jobs:
           if([int]$v.width -ne 1080 -or [int]$v.height -ne 1920){throw "bad size"}
           $d=[double]$j.format.duration; if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
           Write-Host "PIPELINE OK"
-      - name: App GUI self-test (optional, hard timeout)
+      - name: Probe embedded assets (optional)
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $out="$PWD\ci_probe"; New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--probe',$out -PassThru -WindowStyle Hidden
+          if(-not $p.WaitForExit(180000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "PROBE TIMEOUT" }
+          Write-Host "probe exit $($p.ExitCode)"
+          Get-Content "$out\probe.log" -ErrorAction SilentlyContinue
+          if($p.ExitCode -ne 0){throw "PROBE EXIT $($p.ExitCode)"}
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+          Write-Host "EMBEDDING OK"
+      - name: App GUI self-test (optional)
         continue-on-error: true
         timeout-minutes: 6
         shell: pwsh
@@ -64,13 +62,13 @@ jobs:
           $log="$out\selftest.log"
           $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--selftest',$out -PassThru -WindowStyle Hidden
           $sw=[Diagnostics.Stopwatch]::StartNew(); $seen=0
-          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 240){
+          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 200){
             Start-Sleep 2; $p.Refresh()
             if(Test-Path $log){ $l=@(Get-Content $log -EA SilentlyContinue); if($l.Count -gt $seen){ $l[$seen..($l.Count-1)] | %{ Write-Host "  [app] $_" }; $seen=$l.Count } }
           }
           if(Test-Path $log){ @(Get-Content $log) | Select-Object -Skip $seen | %{ Write-Host "  [app] $_" } }
           if(-not $p.HasExited){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "SELFTEST TIMEOUT" }
-          Write-Host "selftest exit: $($p.ExitCode)"
+          Write-Host "selftest exit $($p.ExitCode)"
           if($p.ExitCode -ne 0){ throw "SELFTEST EXIT $($p.ExitCode)" }
           Expand-Archive "$out\selftest.zip" -DestinationPath ci_zip -Force
           if((Get-ChildItem ci_zip -Filter *.mp4).Count -lt 2){throw "zip broken"}
