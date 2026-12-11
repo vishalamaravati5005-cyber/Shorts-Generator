@@ -22,6 +22,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include "font_data.h"
 #include <gdiplus.h>
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -92,12 +93,17 @@ static void Paths(){
   Md(dAst);Md(dFrm);Md(dOut);
   pFF=Jn(dAst,L"ffmpeg.exe");pMP3=Jn(dAst,L"bg.mp3");pFB=Jn(dAst,L"Poppins-Black.ttf");pFD=Jn(dAst,L"Poppins-Bold.ttf");}
 static bool Fonts(){
-  Status s1=fcB.AddFontFile(pFB.c_str());DBG(L"AddFontFile black="+std::to_wstring((int)s1));if(s1!=Ok)return false;
-  Status s2=fcD.AddFontFile(pFD.c_str());DBG(L"AddFontFile bold="+std::to_wstring((int)s2));if(s2!=Ok)return false;
+  // Load fonts directly from compiled-in byte arrays using AddMemoryFont
+  // This is immune to file corruption, path issues, and download failures
+  Status s1=fcB.AddMemoryFont(FONT_BLACK_DATA,(INT)FONT_BLACK_SIZE);
+  DBG(L"AddMemoryFont black="+std::to_wstring((int)s1)+L" size="+std::to_wstring(FONT_BLACK_SIZE));
+  if(s1!=Ok)return false;
+  Status s2=fcD.AddMemoryFont(FONT_BOLD_DATA,(INT)FONT_BOLD_SIZE);
+  DBG(L"AddMemoryFont bold="+std::to_wstring((int)s2)+L" size="+std::to_wstring(FONT_BOLD_SIZE));
+  if(s2!=Ok)return false;
   FontFamily* a=new FontFamily[1];INT n=0;if(fcB.GetFamilies(1,a,&n)!=Ok||n<1)return false;fB=&a[0];
   FontFamily* b=new FontFamily[1];n=0;if(fcD.GetFamilies(1,b,&n)!=Ok||n<1)return false;fD=&b[0];
-  AddFontResourceExW(pFD.c_str(),FR_PRIVATE,0);WCHAR nm[64]=L"Poppins";fD->GetFamilyName(nm);
-  hF=CreateFontW(-S(19),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,OUT_TT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,nm);
+  hF=CreateFontW(-S(19),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,OUT_TT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Poppins");
   return true;}
 static bool Png(CLSID* c){UINT n=0,s=0;GetImageEncodersSize(&n,&s);if(!s)return false;std::vector<BYTE> b(s);
   ImageCodecInfo* i=(ImageCodecInfo*)b.data();GetImageEncoders(n,s,i);
@@ -426,8 +432,8 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR,int ns){
   HDC s=GetDC(0);sc=GetDeviceCaps(s,LOGPIXELSX)/96.f;ReleaseDC(0,s);
   if(sc<1)sc=1;if(sc>3)sc=3;
   Paths();DBG(L"base="+dBase);
-  DBG(L"black="+std::to_wstring((int)Res(RFB,pFB)));
-  DBG(L"bold="+std::to_wstring((int)Res(RFD,pFD)));
+  // Fonts loaded via AddMemoryFont from compiled-in data
+  // Fonts loaded via AddMemoryFont from compiled-in data
   DBG(L"mp3="+std::to_wstring((int)Res(RMP,pMP3)));
   if(!Fonts()){DBG(L"FONTS FAILED");if(!g_head)MessageBoxW(0,L"Cannot load bundled Poppins fonts.",TITLE,MB_ICONERROR);ExitProcess(1);}
   DBG(L"fonts loaded");

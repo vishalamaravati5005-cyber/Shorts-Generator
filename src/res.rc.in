@@ -1,5 +1,5 @@
 101 ICON "@A@/app.ico"
-201 RCDATA "@A@/Poppins-Black.ttf"
-202 RCDATA "@A@/Poppins-Bold.ttf"
+// Font removed — now embedded in font_data.h
+// Font removed — now embedded in font_data.h
 203 RCDATA "@A@/bg.mp3"
 204 RCDATA "@A@/ffmpeg.exe"
