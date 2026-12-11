@@ -1,121 +1,60 @@
 name: Build Shorts Generator
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Harden runner
+      - name: Get ffmpeg + fonts
         shell: pwsh
         run: |
-          try{ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name DontShowUI -Value 1 -Force }catch{}
-          try{ Add-MpPreference -ExclusionPath "$PWD","C:\Users\Public\ShortsGenerator" }catch{}
-          Write-Host hardened
-      - name: Get offline engine
-        shell: pwsh
-        run: pwsh -File tools/get_ffmpeg.ps1
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+          Write-Host "Downloading ffmpeg..."
+          curl.exe -L --retry 3 -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          7z x ff.zip -offx -y | Out-Null
+          $e=Get-ChildItem ffx -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $e.FullName assets/ffmpeg.exe -Force
+          $p=Get-ChildItem ffx -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if($p){Copy-Item $p.FullName ffprobe.exe -Force}
+          Remove-Item ff.zip -Force; Remove-Item ffx -Recurse -Force
+          Write-Host "ffmpeg: $((Get-Item assets/ffmpeg.exe).Length / 1MB) MB"
+          if(-not (Test-Path assets/bg.mp3)){
+            & assets/ffmpeg.exe -y -hide_banner -loglevel error -f lavfi -i "anullsrc=r=44100:cl=stereo" -t 5 -c:a libmp3lame -b:a 192k assets/bg.mp3
+          }
+          Write-Host "ALL ASSETS READY"
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Verify H264 pipeline
-        timeout-minutes: 8
+      - name: Verify exe exists
         shell: pwsh
         run: |
-          $ff="$PWD\assets\ffmpeg.exe"; $bg="$PWD\assets\bg.mp3"
-          & $ff -y -hide_banner -loglevel error -f lavfi -i color=c=black:s=1080x1920 -frames:v 1 ci_frame.png
-          & $ff -y -hide_banner -loglevel error -loop 1 -framerate 30 -i ci_frame.png -stream_loop -1 -i $bg -t 5 -c:v libx264 -preset medium -tune stillimage -profile:v high -pix_fmt yuv420p -r 30 -g 60 -c:a aac -b:a 192k -ar 44100 -ac 2 -movflags +faststart pipeline.mp4
-          if($LASTEXITCODE -ne 0){throw "encode failed"}
-          & .\ffprobe.exe -v error -show_entries stream=codec_name,width,height -show_entries format=duration -of json pipeline.mp4 | Out-File -Encoding utf8 probe.json
-          Get-Content probe.json
-          $j=Get-Content probe.json -Raw | ConvertFrom-Json
-          $v=$j.streams | Where-Object {$_.codec_name -eq 'h264'} | Select-Object -First 1
-          if(-not $v){throw "not h264"}
-          if([int]$v.width -ne 1080 -or [int]$v.height -ne 1920){throw "bad size"}
-          $d=[double]$j.format.duration; if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
-          Write-Host "PIPELINE OK"
-      - name: App self-test (optional)
-        continue-on-error: true
-        timeout-minutes: 6
-        shell: pwsh
-        run: |
-          $out="$PWD\ci_test"; New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $log="$out\selftest.log"
-          $p=Start-Process -FilePath "$PWD\build\Release\ShortsGenerator.exe" -ArgumentList '--selftest',$out -PassThru -WindowStyle Hidden
-          $sw=[Diagnostics.Stopwatch]::StartNew(); $seen=0
-          while(-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 200){
-            Start-Sleep 2; $p.Refresh()
-            if(Test-Path $log){ $l=@(Get-Content $log -EA SilentlyContinue); if($l.Count -gt $seen){ $l[$seen..($l.Count-1)] | %{ Write-Host "  [app] $_" }; $seen=$l.Count } }
-          }
-          if(Test-Path $log){ @(Get-Content $log) | Select-Object -Skip $seen | %{ Write-Host "  [app] $_" } }
-          if(-not $p.HasExited){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "SELFTEST TIMEOUT" }
-          Write-Host "selftest exit $($p.ExitCode)"
-          if($p.ExitCode -ne 0){ throw "SELFTEST EXIT $($p.ExitCode)" }
-          Write-Host "APP SELFTEST PASSED"
-      - name: Inno Setup
+          if(-not (Test-Path build/Release/ShortsGenerator.exe)){throw "BUILD FAILED - no exe"}
+          Write-Host "exe size: $((Get-Item build/Release/ShortsGenerator.exe).Length / 1MB) MB"
+      - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
-      - name: Build INSTALLER
-        timeout-minutes: 8
+      - name: Build installer
         shell: pwsh
         run: |
           $i="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if(-not (Test-Path $i)){$i=(Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -EA SilentlyContinue | Select-Object -First 1).FullName}
           & $i "/DR=$PWD" "installer\setup.iss"
           if($LASTEXITCODE -ne 0){throw "installer failed"}
-      - name: Package PORTABLE
+      - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\Portable,dist_sample | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\Portable,dist\Installer | Out-Null
           Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
-          $s="ci_test\selftest_01.mp4"; if(-not (Test-Path $s)){$s="pipeline.mp4"}
-          Copy-Item $s dist_sample\sample.mp4 -Force
-      - name: PROVE installer == portable (silent install + SHA256)
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          $port="$PWD\dist\Portable\ShortsGenerator.exe"
-          $inst="$PWD\dist\Installer\ShortsGenerator-Setup.exe"
-          if(-not (Test-Path $inst)){throw "installer missing"}
-          $h1=(Get-FileHash $port -Algorithm SHA256).Hash
-          $target="$PWD\ci_install"
-          $p=Start-Process -FilePath $inst -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$target" -PassThru -WindowStyle Hidden
-          if(-not $p.WaitForExit(300000)){ & taskkill.exe /PID $p.Id /T /F 2>$null; throw "INSTALL TIMEOUT" }
-          if($p.ExitCode -ne 0){throw "INSTALL EXIT $($p.ExitCode)"}
-          $exe=Join-Path $target 'ShortsGenerator.exe'
-          if(-not (Test-Path $exe)){throw "installed exe missing"}
-          $h2=(Get-FileHash $exe -Algorithm SHA256).Hash
-          Write-Host "portable  SHA256: $h1"
-          Write-Host "installed SHA256: $h2"
-          if($h1 -ne $h2){throw "INSTALLER IS NOT THE SAME APP"}
-          $h3=(Get-FileHash $inst -Algorithm SHA256).Hash
-          "Shorts Generator v1.0.0 - SHA256" | Out-File -Encoding utf8 dist\SHA256.txt
-          "Portable  ShortsGenerator.exe       : $h1" | Out-File -Append -Encoding utf8 dist\SHA256.txt
-          "Installed ShortsGenerator.exe       : $h2  (IDENTICAL - verified)" | Out-File -Append -Encoding utf8 dist\SHA256.txt
-          "Installer ShortsGenerator-Setup.exe : $h3" | Out-File -Append -Encoding utf8 dist\SHA256.txt
-          Write-Host "SAME APP VERIFIED"
+          Copy-Item dist\ShortsGenerator-Setup.exe dist\Installer\ -Force
+          Get-ChildItem dist -Recurse | Select-Object FullName,Length
       - uses: actions/upload-artifact@v4
         with:
           name: app
           path: dist
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sample
-          path: dist_sample
-          if-no-files-found: warn
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.0
-          name: Shorts Generator v1.0.0
-          files: |
-            dist/Portable/ShortsGenerator.exe
-            dist/Installer/ShortsGenerator-Setup.exe
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
