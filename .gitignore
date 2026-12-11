@@ -1,0 +1,8 @@
+build/
+dist/
+ffx/
+ff.zip
+ffprobe.exe
+ci_test/
+ci_zip/
+probe.json

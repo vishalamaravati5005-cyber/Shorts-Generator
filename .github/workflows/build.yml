@@ -1,0 +1,70 @@
+name: Build Shorts Generator
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get offline engine
+        shell: pwsh
+        run: pwsh -File tools/get_ffmpeg.ps1
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Self-test (render + H264 + zip)
+        shell: pwsh
+        run: |
+          $p=Start-Process "build\Release\ShortsGenerator.exe" -ArgumentList '--selftest','ci_test' -Wait -PassThru -WindowStyle Hidden
+          Get-Content ci_test\selftest.log -ErrorAction SilentlyContinue
+          if($p.ExitCode -ne 0){throw "SELFTEST FAILED $($p.ExitCode)"}
+          & .\ffprobe.exe -v error -show_entries stream=codec_name,width,height -show_entries format=duration -of json ci_test\selftest_01.mp4 | Out-File -Encoding utf8 probe.json
+          Get-Content probe.json
+          $j=Get-Content probe.json -Raw | ConvertFrom-Json
+          $v=$j.streams | Where-Object {$_.codec_name -eq 'h264'} | Select-Object -First 1
+          if(-not $v){throw "not h264"}
+          if([int]$v.width -ne 1080 -or [int]$v.height -ne 1920){throw "bad size"}
+          $d=[double]$j.format.duration
+          if($d -lt 4.7 -or $d -gt 5.4){throw "bad duration $d"}
+          Expand-Archive ci_test\selftest.zip -DestinationPath ci_zip -Force
+          if((Get-ChildItem ci_zip -Filter *.mp4).Count -lt 2){throw "zip broken"}
+          Write-Host "SELFTEST PASSED"
+      - name: Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Installer
+        shell: pwsh
+        run: |
+          $i="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if(-not (Test-Path $i)){$i=(Get-ChildItem "C:\Program Files*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName}
+          & $i "/DR=$PWD" "installer\setup.iss"
+          if($LASTEXITCODE -ne 0){throw "installer failed"}
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\Portable | Out-Null
+          Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sample
+          path: ci_test/selftest_01.mp4
+          if-no-files-found: warn
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Shorts Generator v1.0.0
+          files: |
+            dist/Portable/ShortsGenerator.exe
+            dist/Installer/ShortsGenerator-Setup.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
