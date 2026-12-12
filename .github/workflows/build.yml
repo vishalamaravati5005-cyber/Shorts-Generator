@@ -1,61 +1,61 @@
 name: Build Shorts Generator
+
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
-permissions:
-  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Get ffmpeg + bg.mp3
+
+      - name: Download assets
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path assets | Out-Null
-          if(-not (Test-Path assets/ffmpeg.exe)){
-            Write-Host "Downloading ffmpeg..."
-            curl.exe -L --retry 3 -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-            if($LASTEXITCODE -ne 0){throw "ffmpeg download failed"}
-            7z x ff.zip -offx -y | Out-Null
-            $e=Get-ChildItem ffx -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-            Copy-Item $e.FullName assets/ffmpeg.exe -Force
-            $p=Get-ChildItem ffx -Recurse -Filter ffprobe.exe | Select-Object -First 1
-            if($p){Copy-Item $p.FullName ffprobe.exe -Force}
-            Remove-Item ff.zip -Force; Remove-Item ffx -Recurse -Force
-          }
-          if(-not (Test-Path assets/bg.mp3)){
-            & assets/ffmpeg.exe -y -hide_banner -loglevel error -f lavfi -i "anullsrc=r=44100:cl=stereo" -t 5 -c:a libmp3lame -b:a 192k assets/bg.mp3
-          }
-          Write-Host "ALL ASSETS READY"
+          New-Item -ItemType Directory -Force -Path src | Out-Null
+          # ffmpeg
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath fftmp -Force
+          Copy-Item (Get-ChildItem fftmp -Recurse -Filter ffmpeg.exe | Select -First 1).FullName src/ffmpeg.exe
+          Remove-Item ff.zip, fftmp -Recurse -Force
+          # bg.mp3 (5s silence as fallback)
+          & src/ffmpeg.exe -y -f lavfi -i anullsrc=r=44100:cl=stereo -t 5 -c:a libmp3lame -b:a 192k src/bg.mp3
+          Write-Host "Assets ready"
+
       - name: Configure
         run: cmake -S . -B build -A x64
+
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Verify exe
+
+      - name: Verify
         shell: pwsh
         run: |
-          if(-not (Test-Path build/Release/ShortsGenerator.exe)){throw "BUILD FAILED"}
-          Write-Host "exe: $([math]::Round((Get-Item build/Release/ShortsGenerator.exe).Length/1MB,2)) MB"
+          if (-not (Test-Path build/Release/ShortsGenerator.exe)) { throw "BUILD FAILED" }
+          Write-Host "EXE size: $((Get-Item build/Release/ShortsGenerator.exe).Length / 1MB) MB"
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
-      - name: Build installer
+
+      - name: Build Installer
         shell: pwsh
         run: |
-          $i="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          & $i "/DR=$PWD" "installer\setup.iss"
-          if($LASTEXITCODE -ne 0){throw "installer failed"}
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc installer/setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer failed" }
+
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\Portable | Out-Null
-          Copy-Item build\Release\ShortsGenerator.exe dist\Portable\ShortsGenerator.exe -Force
-          if(-not (Test-Path dist\Portable\ShortsGenerator.exe)){throw "portable missing"}
-          if(-not (Test-Path dist\Installer\ShortsGenerator-Setup.exe)){throw "installer missing"}
-          Get-ChildItem dist -Recurse | Select-Object FullName,@{N='MB';E={[math]::Round($_.Length/1MB,2)}}
+          New-Item -ItemType Directory -Force -Path dist/Portable, dist/Installer | Out-Null
+          Copy-Item build/Release/ShortsGenerator.exe dist/Portable/
+          Copy-Item installer/Output/ShortsGenerator-Setup.exe dist/Installer/
+          Get-ChildItem dist -Recurse | Select FullName, Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: app
