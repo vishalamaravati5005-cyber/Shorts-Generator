@@ -1,17 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(ShortsGenerator LANGUAGES CXX)
-enable_language(RC)
+project(ShortsGenerator LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 17)
-set(A "${CMAKE_CURRENT_SOURCE_DIR}/assets")
-foreach(f ffmpeg.exe bg.mp3 app.ico)
-  if(NOT EXISTS "${A}/${f}")
-    message(FATAL_ERROR "missing assets/${f} -> run tools/get_ffmpeg.ps1")
-  endif()
-endforeach()
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/res.rc.in" "${CMAKE_CURRENT_BINARY_DIR}/res.rc" @ONLY)
-add_executable(ShortsGenerator WIN32 src/main.cpp "${CMAKE_CURRENT_BINARY_DIR}/res.rc")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(ShortsGenerator WIN32
+  src/main.cpp
+  src/res.rc
+)
+target_include_directories(ShortsGenerator PRIVATE src)
 target_compile_definitions(ShortsGenerator PRIVATE UNICODE _UNICODE)
 if(MSVC)
-  target_compile_options(ShortsGenerator PRIVATE /utf-8 /EHsc /O2)
+  target_compile_options(ShortsGenerator PRIVATE /utf-8 /EHsc /O2 /W3 /bigobj)
 endif()
 target_link_libraries(ShortsGenerator PRIVATE gdiplus gdi32 user32 shell32 comdlg32 comctl32 ole32 advapi32)
