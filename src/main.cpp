@@ -69,27 +69,48 @@ static bool WriteFileData(const std::wstring& path, const void* data, size_t siz
     return ok && w == size;
 }
 
+static std::wstring g_basePath;
+
 static bool ExtractResources() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
-    std::wstring base = JoinPath(tmp, L"ShortsGenerator");
-    CreateDirectoryW(base.c_str(), NULL);
+    g_basePath = JoinPath(tmp, L"ShortsGenerator");
+    CreateDirectoryW(g_basePath.c_str(), NULL);
+    
+    // Check if already extracted
+    std::wstring ffmpegPath = JoinPath(g_basePath, L"ffmpeg.exe");
+    std::wstring bgPath = JoinPath(g_basePath, L"bg.mp3");
+    
+    if (GetFileAttributesW(ffmpegPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(bgPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;  // Already extracted
+    }
     
     // Extract ffmpeg
     HRSRC hRes = FindResourceW(g_hinst, MAKEINTRESOURCEW(IDR_FFMPEG), RT_RCDATA);
-    if (!hRes) return false;
+    if (!hRes) {
+        MessageBoxW(NULL, L"ffmpeg resource not found in EXE", L"Debug", MB_OK);
+        return false;
+    }
     HGLOBAL hData = LoadResource(g_hinst, hRes);
+    if (!hData) return false;
     DWORD sz = SizeofResource(g_hinst, hRes);
     void* data = LockResource(hData);
-    if (!WriteFileData(JoinPath(base, L"ffmpeg.exe"), data, sz)) return false;
+    if (!data || sz == 0) return false;
+    if (!WriteFileData(ffmpegPath, data, sz)) return false;
     
     // Extract bg.mp3
     hRes = FindResourceW(g_hinst, MAKEINTRESOURCEW(IDR_BG_MP3), RT_RCDATA);
-    if (!hRes) return false;
+    if (!hRes) {
+        MessageBoxW(NULL, L"bg.mp3 resource not found in EXE", L"Debug", MB_OK);
+        return false;
+    }
     hData = LoadResource(g_hinst, hRes);
+    if (!hData) return false;
     sz = SizeofResource(g_hinst, hRes);
     data = LockResource(hData);
-    if (!WriteFileData(JoinPath(base, L"bg.mp3"), data, sz)) return false;
+    if (!data || sz == 0) return false;
+    if (!WriteFileData(bgPath, data, sz)) return false;
     
     return true;
 }
@@ -182,11 +203,8 @@ static bool RenderFrame(const std::wstring& line, const std::wstring& outputPath
 }
 
 static bool EncodeVideo(const std::wstring& pngPath, const std::wstring& videoPath) {
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring base = JoinPath(tmp, L"ShortsGenerator");
-    std::wstring ffmpeg = JoinPath(base, L"ffmpeg.exe");
-    std::wstring bg = JoinPath(base, L"bg.mp3");
+    std::wstring ffmpeg = JoinPath(g_basePath, L"ffmpeg.exe");
+    std::wstring bg = JoinPath(g_basePath, L"bg.mp3");
     
     std::wstringstream cmd;
     cmd << L"\"" << ffmpeg << L"\" -y -hide_banner -loglevel error "
@@ -220,11 +238,8 @@ static bool EncodeVideo(const std::wstring& pngPath, const std::wstring& videoPa
 static void WorkerThread() {
     g_running = true;
     
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring base = JoinPath(tmp, L"ShortsGenerator");
-    std::wstring frames = JoinPath(base, L"frames");
-    std::wstring output = JoinPath(base, L"output");
+    std::wstring frames = JoinPath(g_basePath, L"frames");
+    std::wstring output = JoinPath(g_basePath, L"output");
     
     CreateDirectoryW(frames.c_str(), NULL);
     CreateDirectoryW(output.c_str(), NULL);

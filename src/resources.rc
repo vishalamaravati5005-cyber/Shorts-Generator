@@ -1,0 +1,8 @@
+#include <windows.h>
+
+// Icon
+IDI_ICON1 ICON "assets/app.ico"
+
+// Embedded binary resources (RCDATA type)
+IDR_FFMPEG RCDATA "assets/ffmpeg.exe"
+IDR_BG_MP3 RCDATA "assets/bg.mp3"
