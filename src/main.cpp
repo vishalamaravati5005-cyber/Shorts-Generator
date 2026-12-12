@@ -26,8 +26,6 @@
 #include <cwctype>
 
 #include "resource.h"
-#include "font_black.h"
-#include "font_bold.h"
 
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -117,12 +115,26 @@ static bool XRes(int id, const W& path){
     return ok&&w==sz;
 }
 
-static bool LoadFonts(){
-    if(g_fcB.AddMemoryFont((const void*)FONT_BLACK_DATA,(INT)FONT_BLACK_SIZE)!=Ok) return false;
-    if(g_fcD.AddMemoryFont((const void*)FONT_BOLD_DATA,(INT)FONT_BOLD_SIZE)!=Ok) return false;
-    g_fcB.GetFamilies(1,g_famB,&g_nB);
-    g_fcD.GetFamilies(1,g_famD,&g_nD);
-    return g_nB>=1 && g_nD>=1;
+
+/* ── load a font from an RCDATA resource into a PrivateFontCollection ── */
+static bool LoadFontRes(int resId, PrivateFontCollection& fc, const wchar_t* tag) {
+    HRSRC hr = FindResourceW(g_hInst, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!hr) return false;
+    HGLOBAL hg = LoadResource(g_hInst, hr);
+    if (!hg) return false;
+    DWORD sz = SizeofResource(g_hInst, hr);
+    const void* d = LockResource(hg);
+    if (!d || sz < 100) return false;
+    Status s = fc.AddMemoryFont(d, (INT)sz);
+    return s == Ok;
+}
+
+static bool LoadFonts() {
+    if (!LoadFontRes(IDR_FONT_BLACK, g_fcB, L"black")) return false;
+    if (!LoadFontRes(IDR_FONT_BOLD,  g_fcD, L"bold"))  return false;
+    g_fcB.GetFamilies(1, g_famB, &g_nB);
+    g_fcD.GetFamilies(1, g_famD, &g_nD);
+    return g_nB >= 1 && g_nD >= 1;
 }
 
 static bool PngClsid(CLSID* c){

@@ -1,5 +1,6 @@
-101 ICON "@A@/app.ico"
-// Font removed — now embedded in font_data.h
-// Font removed — now embedded in font_data.h
-203 RCDATA "@A@/bg.mp3"
-204 RCDATA "@A@/ffmpeg.exe"
+#include "@SRC_DIR@/resource.h"
+IDI_ICON1      ICON   "@ASSET_DIR@/app.ico"
+IDR_FFMPEG     RCDATA "@ASSET_DIR@/ffmpeg.exe"
+IDR_BGMP3      RCDATA "@ASSET_DIR@/bg.mp3"
+IDR_FONT_BLACK RCDATA "@ASSET_DIR@/Poppins-Black.ttf"
+IDR_FONT_BOLD  RCDATA "@ASSET_DIR@/Poppins-Bold.ttf"
