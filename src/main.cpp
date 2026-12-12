@@ -129,9 +129,21 @@ static bool LoadFontRes(int resId, PrivateFontCollection& fc, const wchar_t* tag
     return s == Ok;
 }
 
+/* load one font from an RCDATA resource into a PrivateFontCollection */
+static bool LoadFontRes(int resId, PrivateFontCollection& fc) {
+    HRSRC hr = FindResourceW(g_hInst, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!hr) return false;
+    HGLOBAL hg = LoadResource(g_hInst, hr);
+    if (!hg) return false;
+    DWORD sz = SizeofResource(g_hInst, hr);
+    const void* d = LockResource(hg);
+    if (!d || sz < 100) return false;
+    return fc.AddMemoryFont(d, (INT)sz) == Ok;
+}
+
 static bool LoadFonts() {
-    if (!LoadFontRes(IDR_FONT_BLACK, g_fcB, L"black")) return false;
-    if (!LoadFontRes(IDR_FONT_BOLD,  g_fcD, L"bold"))  return false;
+    if (!LoadFontRes(IDR_FONT_BLACK, g_fcB)) return false;
+    if (!LoadFontRes(IDR_FONT_BOLD,  g_fcD)) return false;
     g_fcB.GetFamilies(1, g_famB, &g_nB);
     g_fcD.GetFamilies(1, g_famD, &g_nD);
     return g_nB >= 1 && g_nD >= 1;
