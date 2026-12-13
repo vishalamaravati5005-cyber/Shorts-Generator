@@ -25,6 +25,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
+#include <windowsx.h>
 #include <shlwapi.h>
 #include <algorithm>
 using std::min; using std::max;
@@ -530,38 +531,150 @@ static void WorkerMain() {
     CoUninitialize();
 }
 
-// ---------------- Native system UI ----------------
-static void SetStatusText(const wchar_t* t) { SetWindowTextW(g_status, t); }
-static void UpdateProgressUI() {
-    if (g_total > 0) {
-        SendMessageW(g_progBar, PBM_SETRANGE32, 0, (LPARAM)g_total);
-        SendMessageW(g_progBar, PBM_SETPOS, (WPARAM)g_done, 0);
-        wchar_t s[160];
-        swprintf(s, 160, L"Generated %d / %d videos (%d%%)", g_done, g_total, g_done * 100 / g_total);
-        SetStatusText(s);
-    }
+// ---------------- UI: red & black, rounded corners, compact, auto-aligned ----------------
+// Every control position is computed from one grid (UI margin + spacing) -> always aligned.
+static const int UI_W = 560, UI_H = 316;
+static HBRUSH g_editBg = nullptr;
+static bool g_canSave = false;
+static int g_hover = 0, g_pressBtn = 0;
+static bool g_tracking = false;
+static std::wstring g_statusText = L"Ready - paste prayer lines, then Generate (or press Enter).";
+static Color g_statusColor(255, 255, 255, 255);
+
+struct UiRects { RectF hdr, bord, edit, gen, save, prog, row, status; };
+static UiRects ComputeUI() {
+    UiRects u;
+    REAL M = Sf(16.f), CW = Sf(UI_W - 32);
+    u.hdr    = RectF(M, Sf(14.f), CW, Sf(20.f));
+    u.bord   = RectF(M, Sf(42.f), CW, Sf(150.f));
+    u.edit   = RectF(M + Sf(3.f), Sf(45.f), CW - Sf(6.f), Sf(144.f));
+    REAL bw = (CW - Sf(12.f)) / 2.f, by = Sf(204.f), bh = Sf(36.f);
+    u.gen    = RectF(M, by, bw, bh);
+    u.save   = RectF(M + bw + Sf(12.f), by, bw, bh);
+    u.prog   = RectF(M, Sf(252.f), CW, Sf(10.f));
+    u.row    = RectF(M, Sf(268.f), CW, Sf(16.f));
+    u.status = RectF(M, Sf(290.f), CW, Sf(16.f));
+    return u;
 }
+static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
+    GraphicsPath* p = new GraphicsPath(); REAL d = rad * 2.f;
+    if (d > r.Width) d = r.Width; if (d > r.Height) d = r.Height;
+    p->AddArc(r.X, r.Y, d, d, 180.f, 90.f);
+    p->AddArc(r.GetRight() - d, r.Y, d, d, 270.f, 90.f);
+    p->AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0.f, 90.f);
+    p->AddArc(r.X, r.GetBottom() - d, d, d, 90.f, 90.f);
+    p->CloseFigure(); return p;
+}
+static void SetStatus(const std::wstring& t, Color c) { g_statusText = t; g_statusColor = c; InvalidateRect(g_hwnd, nullptr, FALSE); }
+
+static void DrawVBtn(Graphics& g, const RectF& r, const wchar_t* label, bool enabled, bool hover, bool pressed, bool playIcon) {
+    Color c1, c2;
+    if (!enabled)     { c1 = c2 = Color(255, 30, 30, 30); }
+    else if (pressed) { c1 = Color(255, 150, 8, 20); c2 = Color(255, 118, 6, 16); }
+    else if (hover)   { c1 = Color(255, 255, 56, 72); c2 = Color(255, 224, 18, 34); }
+    else              { c1 = Color(255, 255, 45, 64); c2 = Color(255, 184, 14, 31); }
+    LinearGradientBrush br(r, c1, c2, LinearGradientModeHorizontal);
+    GraphicsPath* p = RoundRectPath(r, r.Height / 2.f);
+    g.FillPath(&br, p);
+    if (!enabled) { Pen pe(Color(255, 62, 62, 62), 1.f); g.DrawPath(&pe, p); }
+    delete p;
+    Color tc = enabled ? Color(255, 255, 255, 255) : Color(255, 122, 122, 122);
+    SolidBrush tb(tc);
+    Font f(&g_famBold[0], Sf(13.f), FontStyleRegular, UnitPixel);
+    StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
+    RectF bb; g.MeasureString(label, -1, &f, PointF(0.f, 0.f), &sf, &bb);
+    REAL iconW = Sf(14.f), gap = Sf(8.f);
+    REAL x = r.X + (r.Width - (iconW + gap + bb.Width)) / 2.f, cy = r.Y + r.Height / 2.f;
+    if (playIcon) {
+        PointF pts[3] = { PointF(x, cy - Sf(7.f)), PointF(x, cy + Sf(7.f)), PointF(x + iconW, cy) };
+        g.FillPolygon(&tb, pts, 3);
+    } else {
+        REAL sw = Sf(5.f);
+        g.FillRectangle(&tb, x + iconW / 2.f - sw / 2.f, cy - Sf(8.f), sw, Sf(9.f));
+        PointF pts[3] = { PointF(x + iconW / 2.f - Sf(6.f), cy + Sf(1.f)), PointF(x + iconW / 2.f + Sf(6.f), cy + Sf(1.f)), PointF(x + iconW / 2.f, cy + Sf(7.f)) };
+        g.FillPolygon(&tb, pts, 3);
+        g.FillRectangle(&tb, x, cy + Sf(9.f), iconW, Sf(2.5f));
+    }
+    g.DrawString(label, -1, &f, RectF(x + iconW + gap, r.Y, bb.Width + 4.f, r.Height), &sf, &tb);
+}
+
+static void PaintUI(HDC hdc) {
+    RECT rc; GetClientRect(g_hwnd, &rc); int w = rc.right, h = rc.bottom;
+    if (w < 8 || h < 8) return;
+    Bitmap buf(w, h, PixelFormat32bppARGB);
+    Graphics g(&buf);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    UiRects u = ComputeUI();
+
+    LinearGradientBrush bg(Rect(0, 0, w, h), Color(255, 18, 18, 18), Color(255, 5, 5, 5), LinearGradientModeVertical);
+    g.FillRectangle(&bg, 0, 0, w, h);
+
+    // header: red accent bar + title + spec (right)
+    GraphicsPath* ab = RoundRectPath(RectF(u.hdr.X, u.hdr.Y + Sf(1.f), Sf(4.f), u.hdr.Height - Sf(2.f)), Sf(2.f));
+    SolidBrush red(Color(255, 225, 29, 46)); g.FillPath(&red, ab); delete ab;
+    Font fT(&g_famBlack[0], Sf(15.f), FontStyleRegular, UnitPixel);
+    SolidBrush white(Color(255, 255, 255, 255));
+    StringFormat sfL; sfL.SetAlignment(StringAlignmentNear); sfL.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(L"SHORTS GENERATOR", -1, &fT, RectF(u.hdr.X + Sf(12.f), u.hdr.Y, u.hdr.Width - Sf(12.f), u.hdr.Height), &sfL, &white);
+    Font fS(&g_famBold[0], Sf(10.5f), FontStyleRegular, UnitPixel);
+    SolidBrush dim(Color(200, 255, 120, 130));
+    StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264 \u2022 OFFLINE", -1, &fS, u.hdr, &sfR, &dim);
+
+    // input border (rounded, red)
+    Pen border(Color(255, 225, 29, 46), Sf(1.5f));
+    GraphicsPath* bp = RoundRectPath(u.bord, Sf(10.f)); g.DrawPath(&border, bp); delete bp;
+
+    // buttons (rounded pills)
+    DrawVBtn(g, u.gen, L"Generate Videos", !g_busy.load(), g_hover == 1, g_pressBtn == 1, true);
+    DrawVBtn(g, u.save, L"Save All (ZIP)", g_canSave && !g_busy.load(), g_hover == 2, g_pressBtn == 2, false);
+
+    // slim rounded progress bar
+    GraphicsPath* tp = RoundRectPath(u.prog, u.prog.Height / 2.f);
+    SolidBrush trk(Color(255, 29, 29, 29)); g.FillPath(&trk, tp); delete tp;
+    float frac = g_total > 0 ? (float)g_done / (float)g_total : 0.f;
+    if (frac > 0.f) {
+        RectF fr = u.prog; fr.Width = max(u.prog.Width * frac, u.prog.Height);
+        GraphicsPath* fp = RoundRectPath(fr, fr.Height / 2.f);
+        LinearGradientBrush pb(fr, Color(255, 255, 45, 64), Color(255, 160, 10, 24), LinearGradientModeHorizontal);
+        g.FillPath(&pb, fp); delete fp;
+    }
+    wchar_t lt[96], rt[32];
+    if (g_total > 0) { swprintf(lt, 96, L"Generated %d / %d videos", g_done, g_total); swprintf(rt, 32, L"%d%%", g_done * 100 / g_total); }
+    else { wcscpy_s(lt, L"Waiting for generation"); wcscpy_s(rt, L"0%"); }
+    Font fR(&g_famBold[0], Sf(11.f), FontStyleRegular, UnitPixel);
+    SolidBrush rowC(Color(235, 255, 255, 255));
+    g.DrawString(lt, -1, &fR, u.row, &sfL, &rowC);
+    g.DrawString(rt, -1, &fR, u.row, &sfR, &rowC);
+
+    // status line
+    Font fSt(&g_famBold[0], Sf(11.f), FontStyleRegular, UnitPixel);
+    SolidBrush stB(g_statusColor);
+    StringFormat sfE; sfE.SetTrimming(StringTrimmingEllipsisCharacter); sfE.SetFormatFlags(StringFormatFlagsNoWrap);
+    g.DrawString(g_statusText.c_str(), -1, &fSt, u.status, &sfE, &stB);
+
+    Graphics scr(hdc); scr.DrawImage(&buf, 0, 0);
+}
+
 static void OnGenerate() {
     if (g_busy.load()) return;
     int len = GetWindowTextLengthW(g_edit);
     std::wstring text(len + 1, L'\0');
     GetWindowTextW(g_edit, &text[0], len + 1); text.resize(len);
     auto lines = SplitLines(text);
-    if (lines.empty()) { SetStatusText(L"Please type at least one prayer line first."); return; }
+    if (lines.empty()) { SetStatus(L"Please type at least one prayer line first.", Color(255, 255, 200, 90)); return; }
     if (g_worker.joinable()) g_worker.join();
     g_lines = lines; g_videos.clear();
     g_runDir = g_baseDir + L"\\run_" + std::to_wstring(GetTickCount64());
     CreateDirectoryW(g_runDir.c_str(), nullptr);
-    g_total = (int)lines.size(); g_done = 0; g_cancel = false; g_busy = true;
-    EnableWindow(g_btnGen, FALSE); EnableWindow(g_btnSave, FALSE);
-    SendMessageW(g_progBar, PBM_SETRANGE32, 0, (LPARAM)g_total);
-    SendMessageW(g_progBar, PBM_SETPOS, 0, 0);
-    wchar_t s[128]; swprintf(s, 128, L"Generating videos (%u parallel encoders)...", PoolSize());
-    SetStatusText(s);
+    g_total = (int)lines.size(); g_done = 0; g_cancel = false; g_busy = true; g_canSave = false;
+    wchar_t s[128]; swprintf(s, 128, L"Generating %d videos with %u parallel encoders...", g_total, PoolSize());
+    SetStatus(s, Color(255, 255, 255, 255));
     g_worker = std::thread(WorkerMain);
 }
 static void OnSave() {
-    if (g_busy.load() || g_videos.empty()) { SetStatusText(L"Generate videos first, then save."); return; }
+    if (g_busy.load() || g_videos.empty()) { SetStatus(L"Generate videos first, then save.", Color(255, 255, 200, 90)); return; }
     wchar_t file[MAX_PATH] = L"Shorts-Generator-Videos.zip";
     OPENFILENAMEW ofn = { sizeof(ofn) };
     ofn.hwndOwner = g_hwnd;
@@ -569,71 +682,104 @@ static void OnSave() {
     ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.lpstrDefExt = L"zip";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
-    SetStatusText(L"Saving ZIP..."); UpdateWindow(g_hwnd);
+    SetStatus(L"Saving ZIP...", Color(255, 255, 255, 255)); UpdateWindow(g_hwnd);
     if (SaveAllZip(file)) {
         wchar_t msg[160]; swprintf(msg, 160, L"Saved %u videos to ZIP.", (unsigned)g_videos.size());
-        SetStatusText(msg);
+        SetStatus(msg, Color(255, 90, 255, 140));
         MessageBoxW(g_hwnd, (std::wstring(msg) + L"\n\n" + file).c_str(), L"Shorts Generator", MB_OK | MB_ICONINFORMATION);
-    } else SetStatusText(L"Could not write the ZIP file.");
+    } else SetStatus(L"Could not write the ZIP file.", Color(255, 255, 82, 82));
+}
+static int HitBtn(const POINT& pt) {
+    UiRects u = ComputeUI();
+    if (pt.x >= (LONG)u.gen.X && pt.x <= (LONG)u.gen.GetRight() && pt.y >= (LONG)u.gen.Y && pt.y <= (LONG)u.gen.GetBottom())
+        return g_busy.load() ? 0 : 1;
+    if (pt.x >= (LONG)u.save.X && pt.x <= (LONG)u.save.GetRight() && pt.y >= (LONG)u.save.Y && pt.y <= (LONG)u.save.GetBottom())
+        return (g_canSave && !g_busy.load()) ? 2 : 0;
+    return 0;
 }
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN && w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
     if (m == WM_CHAR && w == 1) return 0;
+    if (m == WM_KEYDOWN && w == VK_RETURN) { PostMessageW(g_hwnd, WM_COMMAND, IDC_BTN_GEN, 0); return 0; }
     return CallWindowProcW(g_editOrig, h, m, w, l);
 }
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
-        int mg = S(12);
-        int cw = S(700);
-        HWND lab = CreateWindowExW(0, L"STATIC", L"Prayer lines - one video per line:",
-            WS_CHILD | WS_VISIBLE, mg, mg, cw, S(16), hwnd, nullptr, g_hInst, nullptr);
-        SendMessageW(lab, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-        g_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-            mg, S(32), cw, S(180), hwnd, (HMENU)IDC_EDIT, g_hInst, nullptr);
-        SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        UiRects u = ComputeUI();
+        int ex = (int)u.edit.X, ey = (int)u.edit.Y, ew = (int)u.edit.Width, eh = (int)u.edit.Height;
+        g_edit = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            ex, ey, ew, eh, hwnd, (HMENU)IDC_EDIT, g_hInst, nullptr);
+        SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_editFont, TRUE);
         SendMessageW(g_edit, EM_SETLIMITTEXT, 0x7FFFFFFF, 0);
-        SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(6), S(6)));
+        SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(10), S(10)));
+        HRGN rg = CreateRoundRectRgn(0, 0, ew + 1, eh + 1, S(8), S(8));
+        SetWindowRgn(g_edit, rg, TRUE);
         g_editOrig = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
-        g_btnGen = CreateWindowExW(0, L"BUTTON", L"Generate Videos",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            mg, S(220), S(180), S(40), hwnd, (HMENU)IDC_BTN_GEN, g_hInst, nullptr);
-        SendMessageW(g_btnGen, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-        g_btnSave = CreateWindowExW(0, L"BUTTON", L"Save All (ZIP)",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            mg + S(192), S(220), S(180), S(40), hwnd, (HMENU)IDC_BTN_SAVE, g_hInst, nullptr);
-        SendMessageW(g_btnSave, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-        g_progBar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-            WS_CHILD | WS_VISIBLE, mg, S(272), cw, S(22), hwnd, nullptr, g_hInst, nullptr);
-        g_status = CreateWindowExW(0, L"STATIC", L"Ready.",
-            WS_CHILD | WS_VISIBLE, mg, S(302), cw, S(20), hwnd, nullptr, g_hInst, nullptr);
-        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-        EnableWindow(g_btnSave, FALSE);
         return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, RGB(255, 255, 255));
+        SetBkColor(dc, RGB(21, 21, 21));
+        return (LRESULT)g_editBg;
     }
     case WM_COMMAND:
         if (LOWORD(wParam) == IDC_BTN_GEN) OnGenerate();
         else if (LOWORD(wParam) == IDC_BTN_SAVE) OnSave();
         return 0;
-    case WM_APP_PROGRESS: {
-        g_done = (int)wParam; g_total = (int)lParam;
-        UpdateProgressUI();
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        int hb = HitBtn(pt);
+        if (g_pressBtn == 0 && hb != g_hover) { g_hover = hb; InvalidateRect(hwnd, nullptr, FALSE); }
+        SetCursor(LoadCursorW(nullptr, hb ? IDC_HAND : IDC_ARROW));
+        if (!g_tracking) { TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 }; TrackMouseEvent(&tme); g_tracking = true; }
         return 0;
     }
+    case WM_MOUSELEAVE:
+        g_tracking = false;
+        if (g_pressBtn == 0 && g_hover != 0) { g_hover = 0; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        int hb = HitBtn(pt);
+        if (hb) { g_pressBtn = hb; g_hover = hb; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (g_pressBtn) {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            int hb = HitBtn(pt);
+            int fire = g_pressBtn; g_pressBtn = 0; ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (hb == fire) { if (fire == 1) OnGenerate(); else OnSave(); }
+        }
+        return 0;
+    }
+    case WM_APP_PROGRESS:
+        g_done = (int)wParam; g_total = (int)lParam;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_APP_DONE: {
         g_busy = false; if (g_worker.joinable()) g_worker.join();
-        EnableWindow(g_btnGen, TRUE); EnableWindow(g_btnSave, g_videos.size() > 0);
+        g_canSave = g_videos.size() > 0;
         wchar_t s[160]; swprintf(s, 160, L"Done! %u videos generated - click Save All (ZIP).", (unsigned)wParam);
-        SetStatusText(s);
+        SetStatus(s, Color(255, 90, 255, 140));
         return 0;
     }
     case WM_APP_FAIL: {
         g_busy = false; if (g_worker.joinable()) g_worker.join();
-        EnableWindow(g_btnGen, TRUE); EnableWindow(g_btnSave, g_videos.size() > 0);
-        wchar_t s[224]; swprintf(s, 224, L"Encoder error 0x%08X on video %d. Successful videos can still be saved.", (unsigned)wParam, (int)lParam);
-        SetStatusText(s);
+        g_canSave = g_videos.size() > 0;
+        wchar_t s[224]; swprintf(s, 224, L"Encoder error 0x%08X on video %d. Completed videos can still be saved.", (unsigned)wParam, (int)lParam);
+        SetStatus(s, Color(255, 255, 82, 82));
         return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+        PaintUI(dc);
+        EndPaint(hwnd, &ps); return 0;
     }
     case WM_CLOSE:
         if (g_busy.load()) { g_cancel = true; if (g_worker.joinable()) g_worker.join(); g_busy = false; }
@@ -641,34 +787,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         DeleteTree(g_baseDir);
         if (g_editFont) DeleteObject(g_editFont);
-        if (g_uiFont) DeleteObject(g_uiFont);
+        if (g_editBg) DeleteObject(g_editBg);
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     g_hInst = hInstance;
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
-    InitCommonControlsEx(&icc);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT mhr = MFStartup(MF_VERSION);
     GdiplusStartupInput gsi; GdiplusStartup(&g_gdip, &gsi, nullptr);
     HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
     if (!InitAssetsAndFonts()) { MessageBoxW(nullptr, L"Failed to initialize bundled fonts/assets.", L"Shorts Generator", MB_ICONERROR); return 1; }
-    if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable. On Windows 7 install KB971512 / update Windows Media.", L"Shorts Generator", MB_ICONWARNING);
-    g_uiFont = CreateFontW(-S(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    g_editFont = CreateFontW(-S(18), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable. On Windows 7 install the latest Windows updates.", L"Shorts Generator", MB_ICONWARNING);
+    g_editFont = CreateFontW(-S(15), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Poppins");
+    g_editBg = CreateSolidBrush(RGB(21, 21, 21));
     WNDCLASSEXW wc = { sizeof(wc) };
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc; wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
     wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 16, 16, 0);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"ShortsGeneratorWnd";
     RegisterClassExW(&wc);
-    RECT r = { 0, 0, S(724), S(334) };
+    RECT r = { 0, 0, S(UI_W), S(UI_H) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRect(&r, style, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
