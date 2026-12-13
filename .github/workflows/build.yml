@@ -1,0 +1,42 @@
+name: Build Shorts Generator
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Configure (CMake + MSVC, Win32 = universal 32/64-bit)
+        run: cmake -S . -B build -A Win32
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+      - name: Verify EXE
+        shell: pwsh
+        run: |
+          if (!(Test-Path "build/Release/ShortsGenerator.exe")) { throw "EXE missing" }
+      - name: Build Installer (NSIS)
+        shell: pwsh
+        run: |
+          $mk = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (!(Test-Path $mk)) { choco install nsis -y --no-progress }
+          if (!(Test-Path $mk)) { $mk = (Get-Command makensis).Source }
+          & $mk -NOCD "installer\installer.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS failed" }
+      - name: Package ZIP (Portable + Installer)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/Portable"  | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/Installer" | Out-Null
+          Copy-Item "build/Release/ShortsGenerator.exe" "dist/Portable/ShortsGenerator.exe"
+          Copy-Item "ShortsGenerator-Setup.exe"        "dist/Installer/ShortsGenerator-Setup.exe"
+          Copy-Item "README.md"                        "dist/README.txt"
+          Compress-Archive -Path "dist/*" -DestinationPath "ShortsGenerator-Windows.zip" -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShortsGenerator-Windows
+          path: ShortsGenerator-Windows.zip
+          if-no-files-found: error

@@ -1,0 +1,687 @@
+// ============================================================
+//  Shorts Generator v4 - UNIVERSAL native Windows app
+//  Runs on Windows 7 / 8 / 10 / 11, 32-bit AND 64-bit (single x86 EXE).
+//  - Fonts + pre-encoded 5s AAC music embedded in the EXE (fully offline)
+//  - Bulk CPU speed: parallel H.264 encoder pool (up to all cores)
+//  - Audio is pre-encoded ADTS AAC muxed directly (no runtime audio encoder
+//    needed -> works even on Windows 7)
+//  Layout (1080x1920, pure black):
+//    heading box : x=200 y=300 w=680 h=200  ("TODAY PRAYER", yellow)
+//    prayer  box : x=200 y=540 w=680 h=720  (white, top-aligned, every line centered)
+//    top/bottom 200px stay empty; boxes are clipped and can never touch.
+// ============================================================
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <algorithm>
+using std::min; using std::max;
+#include <gdiplus.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <wrl/client.h>
+#include <string>
+#include <vector>
+#include <utility>
+#include <thread>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+#include "resource.h"
+using namespace Gdiplus;
+using Microsoft::WRL::ComPtr;
+
+static const int VID_W = 1080, VID_H = 1920, FPS = 30, DUR_S = 5;
+static const RectF HEAD_RECT(200.f, 300.f, 680.f, 200.f);
+static const RectF PRAY_RECT(200.f, 540.f, 680.f, 720.f);
+static const UINT32 A_RATE = 44100, A_CH = 2;
+
+static HINSTANCE g_hInst;
+static HWND g_hwnd, g_edit, g_btnGen, g_btnSave, g_progBar, g_status;
+static HFONT g_uiFont = nullptr, g_editFont = nullptr;
+static WNDPROC g_editOrig;
+static int g_dpi = 96; static ULONG_PTR g_gdip = 0;
+static PrivateFontCollection *g_pfcBlack = nullptr, *g_pfcBold = nullptr;
+static FontFamily g_famBlack[1], g_famBold[1];
+static std::wstring g_baseDir, g_runDir, g_fontBlack, g_fontBold;
+static std::vector<std::wstring> g_lines, g_videos;
+static std::thread g_worker;
+static std::atomic<bool> g_busy(false), g_cancel(false);
+static int g_total = 0, g_done = 0;
+static std::vector<BYTE> g_aac;                            // embedded ADTS stream
+static std::vector<std::pair<DWORD,DWORD>> g_frames;      // (offset,len) of raw AAC frames
+
+static int   S(int v)   { return MulDiv(v, g_dpi, 96); }
+static float Sf(float v){ return v * g_dpi / 96.0f; }
+
+static std::string ToUTF8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::vector<std::wstring> SplitLines(const std::wstring& t) {
+    std::vector<std::wstring> raw, out; std::wstring cur;
+    for (wchar_t c : t) { if (c == L'\n') { raw.push_back(cur); cur.clear(); } else if (c != L'\r') cur += c; }
+    raw.push_back(cur);
+    for (auto& s : raw) {
+        size_t a = s.find_first_not_of(L" \t"); if (a == std::wstring::npos) continue;
+        size_t b = s.find_last_not_of(L" \t");
+        out.push_back(s.substr(a, b - a + 1));
+    }
+    return out;
+}
+static bool ExtractRes(int id, const std::wstring& path) {
+    HRSRC rs = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA); if (!rs) return false;
+    HGLOBAL hg = LoadResource(nullptr, rs); if (!hg) return false;
+    void* p = LockResource(hg); DWORD sz = SizeofResource(nullptr, rs); if (!p || !sz) return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0; WriteFile(f, p, sz, &wr, nullptr); CloseHandle(f); return wr == sz;
+}
+static bool LoadResBytes(int id, std::vector<BYTE>& out) {
+    HRSRC rs = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA); if (!rs) return false;
+    HGLOBAL hg = LoadResource(nullptr, rs); if (!hg) return false;
+    void* p = LockResource(hg); DWORD sz = SizeofResource(nullptr, rs); if (!p || !sz) return false;
+    out.assign((const BYTE*)p, (const BYTE*)p + sz); return true;
+}
+static void AddMemFont(int id) {
+    HRSRC rs = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA); if (!rs) return;
+    HGLOBAL hg = LoadResource(nullptr, rs); if (!hg) return;
+    void* p = LockResource(hg); DWORD sz = SizeofResource(nullptr, rs), n = 0;
+    if (p && sz) AddFontMemResourceEx(p, sz, nullptr, &n);
+}
+static void DeleteTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+        std::wstring p = dir + L"\\" + n;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTree(p); else DeleteFileW(p.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h); RemoveDirectoryW(dir.c_str());
+}
+static bool ParseAdts(const BYTE* p, size_t n) {
+    g_frames.clear();
+    size_t off = 0;
+    while (off + 7 <= n) {
+        if (p[off] != 0xFF || (p[off+1] & 0xF6) != 0xF0) return false;
+        int hlen = (p[off+1] & 1) ? 7 : 9;
+        DWORD flen = ((DWORD)(p[off+3] & 0x03) << 11) | ((DWORD)p[off+4] << 3) | ((DWORD)p[off+5] >> 5);
+        if (flen <= (DWORD)hlen || off + flen > n) return false;
+        g_frames.push_back(std::make_pair((DWORD)(off + hlen), flen - hlen));
+        off += flen;
+    }
+    return !g_frames.empty();
+}
+static bool InitAssetsAndFonts() {
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    g_baseDir = std::wstring(tmp) + L"ShortsGenerator";
+    CreateDirectoryW(g_baseDir.c_str(), nullptr);
+    g_fontBlack = g_baseDir + L"\\Poppins-Black.ttf";
+    g_fontBold  = g_baseDir + L"\\Poppins-Bold.ttf";
+    if (!ExtractRes(IDR_FONT_BLACK, g_fontBlack) || !ExtractRes(IDR_FONT_BOLD, g_fontBold)) return false;
+    if (!LoadResBytes(IDR_BG_AAC, g_aac) || !ParseAdts(g_aac.data(), g_aac.size())) return false;
+    g_pfcBlack = new PrivateFontCollection(); g_pfcBlack->AddFontFile(g_fontBlack.c_str());
+    g_pfcBold  = new PrivateFontCollection(); g_pfcBold->AddFontFile(g_fontBold.c_str());
+    if (g_pfcBlack->GetLastStatus() != Ok || g_pfcBold->GetLastStatus() != Ok) return false;
+    INT foundB = 0, foundD = 0;
+    if (g_pfcBlack->GetFamilies(1, g_famBlack, &foundB) != Ok || foundB < 1) return false;
+    if (g_pfcBold->GetFamilies(1, g_famBold, &foundD) != Ok || foundD < 1) return false;
+    AddMemFont(IDR_FONT_BLACK); AddMemFont(IDR_FONT_BOLD);
+    return true;
+}
+
+// ---------------- Rendering: ink-exact centering, fixed non-overlapping boxes ----------------
+static const bool PRAYER_ALIGN_TOP = true;
+static const REAL LINE_SPACING_EM = 1.30f;
+static const ARGB HEADING_ARGB    = 0xFFFFFF00u;  // yellow heading
+static const ARGB PRAYER_ARGB     = 0xFFFFFFFFu;  // white prayer
+
+struct TLine { std::wstring text; RectF ink; };
+
+static StringFormat* TightFmt() {
+    StringFormat* f = StringFormat::GenericTypographic()->Clone();
+    INT fl = (INT)f->GetFormatFlags();
+    fl &= ~(INT)StringFormatFlagsNoClip;
+    fl |= (INT)StringFormatFlagsNoWrap;
+    fl |= (INT)StringFormatFlagsMeasureTrailingSpaces;
+    f->SetFormatFlags((StringFormatFlags)fl);
+    f->SetAlignment(StringAlignmentNear);
+    f->SetLineAlignment(StringAlignmentNear);
+    f->SetTrimming(StringTrimmingNone);
+    return f;
+}
+static REAL AdvWidth(Graphics& g, const std::wstring& s, REAL em, FontFamily* fam, StringFormat* fmt) {
+    if (s.empty()) return 0.f;
+    Font f(fam, em, FontStyleRegular, UnitPixel);
+    SizeF b(0.f, 0.f);
+    g.MeasureString(s.c_str(), (INT)s.size(), &f, SizeF(1000000.f, 1000000.f), fmt, &b);
+    return b.Width;
+}
+static bool InkBounds(const std::wstring& s, REAL em, FontFamily* fam, StringFormat* fmt, RectF& out) {
+    out = RectF(0.f, 0.f, 0.f, 0.f);
+    if (s.empty()) return false;
+    GraphicsPath path;
+    if (path.AddString(s.c_str(), (INT)s.size(), fam, FontStyleRegular, em, PointF(0.f, 0.f), fmt) != Ok) return false;
+    path.Flatten(nullptr, 0.2f);
+    if (path.GetBounds(&out) != Ok) return false;
+    return out.Width > 0.f && out.Height > 0.f;
+}
+static std::vector<std::wstring> WrapAtWidth(Graphics& g, const std::wstring& text, REAL em,
+                                             FontFamily* fam, StringFormat* fmt, REAL maxW) {
+    std::vector<std::wstring> words; std::wstring cur;
+    for (wchar_t c : text) {
+        if (c == L' ' || c == L'\t') { if (!cur.empty()) { words.push_back(cur); cur.clear(); } }
+        else cur += c;
+    }
+    if (!cur.empty()) words.push_back(cur);
+    std::vector<std::wstring> lines; std::wstring line;
+    for (size_t i = 0; i < words.size(); i++) {
+        std::wstring w = words[i];
+        while (w.size() > 1 && AdvWidth(g, w, em, fam, fmt) > maxW) {
+            size_t lo = 1, hi = w.size(), best = 1;
+            while (lo <= hi) {
+                size_t mid = (lo + hi) / 2;
+                if (AdvWidth(g, w.substr(0, mid), em, fam, fmt) <= maxW) { best = mid; lo = mid + 1; }
+                else { if (mid == 0) break; hi = mid - 1; }
+            }
+            if (best < 1) best = 1;
+            if (!line.empty()) { lines.push_back(line); line.clear(); }
+            lines.push_back(w.substr(0, best));
+            w = w.substr(best);
+        }
+        if (line.empty()) line = w;
+        else {
+            std::wstring trial = line + L" " + w;
+            if (AdvWidth(g, trial, em, fam, fmt) <= maxW) line = trial;
+            else { lines.push_back(line); line = w; }
+        }
+    }
+    if (!line.empty()) lines.push_back(line);
+    if (lines.empty()) lines.push_back(text);
+    return lines;
+}
+static bool LayoutBlock(Graphics& g, const std::wstring& text, REAL em, FontFamily* fam, StringFormat* fmt,
+                        REAL maxW, REAL maxH, bool wrap, std::vector<TLine>& out,
+                        REAL& unionTop, REAL& unionH, REAL& lineH) {
+    out.clear();
+    std::vector<std::wstring> ls;
+    if (wrap) ls = WrapAtWidth(g, text, em, fam, fmt, maxW);
+    else      ls.push_back(text);
+    lineH = em * LINE_SPACING_EM;
+    REAL top = 1e9f, bot = -1e9f, widest = 0.f;
+    for (size_t i = 0; i < ls.size(); i++) {
+        TLine tl; tl.text = ls[i];
+        RectF b;
+        if (!InkBounds(tl.text, em, fam, fmt, b)) b = RectF(0.f, 0.f, 0.f, em * 0.7f);
+        tl.ink = b;
+        REAL y0 = (REAL)i * lineH + b.Y;
+        REAL y1 = y0 + b.Height;
+        if (y0 < top) top = y0;
+        if (y1 > bot) bot = y1;
+        if (b.Width > widest) widest = b.Width;
+        out.push_back(tl);
+    }
+    if (out.empty()) return false;
+    unionTop = top; unionH = bot - top;
+    return (widest <= maxW + 0.5f) && (unionH > 0.f) && (unionH <= maxH + 0.5f);
+}
+static REAL FitBlock(Graphics& g, const std::wstring& text, FontFamily* fam, StringFormat* fmt,
+                     REAL maxW, REAL maxH, bool wrap, REAL hiStart,
+                     std::vector<TLine>& best, REAL& uTop, REAL& uH, REAL& lH) {
+    REAL lo = 6.f, hi = hiStart, bestEm = 6.f;
+    best.clear(); uTop = 0.f; uH = 0.f; lH = 0.f;
+    for (int it = 0; it < 26; it++) {
+        REAL mid = (lo + hi) * 0.5f;
+        std::vector<TLine> ls; REAL t = 0.f, h = 0.f, lh = 0.f;
+        if (LayoutBlock(g, text, mid, fam, fmt, maxW, maxH, wrap, ls, t, h, lh)) {
+            bestEm = mid; best = ls; uTop = t; uH = h; lH = lh; lo = mid;
+        } else hi = mid;
+        if (hi - lo < 0.2f) break;
+    }
+    if (best.empty()) { LayoutBlock(g, text, 6.f, fam, fmt, maxW, maxH, wrap, best, uTop, uH, lH); bestEm = 6.f; }
+    return bestEm;
+}
+static bool NeedsDrawString(const std::wstring& s) {
+    for (wchar_t c : s) {
+        if (c >= 0x0590 && c <= 0x1FFF) return true;
+        if (c >= 0x3000) return true;
+    }
+    return false;
+}
+static void DrawBlock(Graphics& g, const RectF& box, const std::vector<TLine>& ls, REAL em, FontFamily* fam,
+                      StringFormat* fmt, REAL unionTop, REAL unionH, REAL lineH,
+                      bool topAlign, bool useDrawString, ARGB argb) {
+    g.SetClip(box);
+    SolidBrush brush((ARGB)argb);
+    REAL offY = topAlign ? (box.Y - unionTop)
+                         : (box.Y + (box.Height - unionH) * 0.5f - unionTop);
+    Font f(fam, em, FontStyleRegular, UnitPixel);
+    for (size_t i = 0; i < ls.size(); i++) {
+        const TLine& tl = ls[i];
+        REAL ox = box.X + (box.Width - tl.ink.Width) * 0.5f - tl.ink.X;
+        REAL oy = offY + (REAL)i * lineH;
+        if (useDrawString) {
+            g.DrawString(tl.text.c_str(), (INT)tl.text.size(), &f, PointF(ox, oy), fmt, &brush);
+        } else {
+            GraphicsPath path;
+            path.AddString(tl.text.c_str(), (INT)tl.text.size(), fam, FontStyleRegular, em, PointF(ox, oy), fmt);
+            g.FillPath(&brush, &path);
+        }
+    }
+    g.ResetClip();
+}
+static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp) {
+    Graphics g(&bmp);
+    g.SetPageUnit(UnitPixel);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetCompositingQuality(CompositingQualityHighQuality);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.Clear(Color(255, 0, 0, 0));
+    StringFormat* fmt = TightFmt();
+
+    std::vector<TLine> hl; REAL ht = 0.f, hh = 0.f, hls = 0.f;
+    REAL hEm = FitBlock(g, L"TODAY PRAYER", g_famBlack, fmt,
+                        HEAD_RECT.Width, HEAD_RECT.Height, false, 220.f, hl, ht, hh, hls);
+    DrawBlock(g, HEAD_RECT, hl, hEm, g_famBlack, fmt, ht, hh, hls, false, false, HEADING_ARGB);
+
+    std::vector<TLine> pl; REAL pt = 0.f, ph = 0.f, pls = 0.f;
+    REAL pEm = FitBlock(g, line, g_famBold, fmt,
+                        PRAY_RECT.Width, PRAY_RECT.Height, true, 140.f, pl, pt, ph, pls);
+    DrawBlock(g, PRAY_RECT, pl, pEm, g_famBold, fmt, pt, ph, pls, PRAYER_ALIGN_TOP, NeedsDrawString(line), PRAYER_ARGB);
+
+    delete fmt;
+}
+static void BitmapToNV12(Bitmap& bmp, std::vector<BYTE>& out) {
+    const int W = VID_W, H = VID_H;
+    out.resize((size_t)W * H * 3 / 2);
+    Rect r(0, 0, W, H); BitmapData bd;
+    bmp.LockBits(&r, ImageLockModeRead, PixelFormat24bppRGB, &bd);
+    const BYTE* base = (const BYTE*)bd.Scan0; int stride = bd.Stride;
+    for (int y = 0; y < H; y++) {
+        const BYTE* row = base + (size_t)y * stride; BYTE* yrow = out.data() + (size_t)y * W;
+        for (int x = 0; x < W; x++) {
+            const BYTE* p = row + x * 3; int b = p[0], gg = p[1], rr = p[2];
+            yrow[x] = (BYTE)(((66 * rr + 129 * gg + 25 * b + 128) >> 8) + 16);
+        }
+    }
+    BYTE* uv = out.data() + (size_t)W * H;
+    for (int y = 0; y < H; y += 2) for (int x = 0; x < W; x += 2) {
+        int b = 0, gg = 0, rr = 0;
+        for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
+            const BYTE* p = base + (size_t)(y + dy) * stride + (x + dx) * 3;
+            b += p[0]; gg += p[1]; rr += p[2];
+        }
+        b /= 4; gg /= 4; rr /= 4;
+        uv[(size_t)(y / 2) * W + x]     = (BYTE)(((-38 * rr - 74 * gg + 112 * b + 128) >> 8) + 128);
+        uv[(size_t)(y / 2) * W + x + 1] = (BYTE)(((112 * rr - 94 * gg - 18 * b + 128) >> 8) + 128);
+    }
+    bmp.UnlockBits(&bd);
+}
+
+// ---------------- Encode: MP4 / H.264 + pre-encoded AAC mux (Win7-safe) ----------------
+static HRESULT WriteBufSample(IMFSinkWriter* w, DWORD stream, const BYTE* data, DWORD len, LONGLONG t, LONGLONG d) {
+    ComPtr<IMFSample> s; HRESULT hr = MFCreateSample(&s); if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaBuffer> b; hr = MFCreateMemoryBuffer(len, &b); if (FAILED(hr)) return hr;
+    BYTE* dst = nullptr; hr = b->Lock(&dst, nullptr, nullptr); if (FAILED(hr)) return hr;
+    memcpy(dst, data, len); b->Unlock(); b->SetCurrentLength(len);
+    s->AddBuffer(b.Get()); s->SetSampleTime(t); s->SetSampleDuration(d);
+    return w->WriteSample(stream, s.Get());
+}
+static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12) {
+    ComPtr<IMFAttributes> at; MFCreateAttributes(&at, 2);
+    at->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    at->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    ComPtr<IMFSinkWriter> w;
+    HRESULT hr = MFCreateSinkWriterFromURL(out.c_str(), nullptr, at.Get(), &w); if (FAILED(hr)) return hr;
+
+    ComPtr<IMFMediaType> vo; MFCreateMediaType(&vo);
+    vo->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    vo->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    vo->SetUINT32(MF_MT_AVG_BITRATE, 6000000);
+    vo->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(vo.Get(), MF_MT_FRAME_SIZE, VID_W, VID_H);
+    MFSetAttributeRatio(vo.Get(), MF_MT_FRAME_RATE, FPS, 1);
+    MFSetAttributeRatio(vo.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    DWORD vs = 0; hr = w->AddStream(vo.Get(), &vs); if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaType> vi; MFCreateMediaType(&vi);
+    vi->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    vi->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    MFSetAttributeSize(vi.Get(), MF_MT_FRAME_SIZE, VID_W, VID_H);
+    MFSetAttributeRatio(vi.Get(), MF_MT_FRAME_RATE, FPS, 1);
+    MFSetAttributeRatio(vi.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    vi->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    hr = w->SetInputMediaType(vs, vi.Get(), nullptr); if (FAILED(hr)) return hr;
+
+    // AAC passthrough stream: pre-encoded frames, AudioSpecificConfig = AAC-LC 44100 stereo
+    static const UINT8 asc[2] = { 0x12, 0x10 };
+    ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
+    ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+    ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+    ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+    ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+    ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+    ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+    hr = ao->SetBlob(MF_MT_USER_DATA, asc, 2); if (FAILED(hr)) return hr;
+    DWORD as = 0; hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
+    hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
+
+    hr = w->BeginWriting(); if (FAILED(hr)) return hr;
+    const LONGLONG fd = 10000000LL / FPS;
+    for (int i = 0; i < FPS * DUR_S; i++) {
+        if (g_cancel.load()) return E_ABORT;
+        hr = WriteBufSample(w.Get(), vs, nv12.data(), (DWORD)nv12.size(), i * fd, fd);
+        if (FAILED(hr)) return hr;
+    }
+    const LONGLONG adur = (LONGLONG)1024 * 10000000LL / A_RATE;
+    LONGLONG atime = 0;
+    for (size_t k = 0; k < g_frames.size(); k++) {
+        if (g_cancel.load()) return E_ABORT;
+        hr = WriteBufSample(w.Get(), as, g_aac.data() + g_frames[k].first, g_frames[k].second, atime, adur);
+        if (FAILED(hr)) return hr;
+        atime += adur;
+    }
+    return w->Finalize();
+}
+
+// ---------------- Native ZIP writer ----------------
+static uint32_t g_crcTable[256]; static bool g_crcInit = false;
+static void InitCRC() { for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : (c >> 1); g_crcTable[i] = c; } g_crcInit = true; }
+static uint32_t CRC32(uint32_t crc, const BYTE* p, size_t n) { crc = ~crc; for (size_t i = 0; i < n; i++) crc = g_crcTable[(crc ^ p[i]) & 0xFF] ^ (crc >> 8); return ~crc; }
+struct ZEnt { std::string name; uint32_t crc, size, offset; uint16_t t, d; };
+static void put16(std::vector<BYTE>& v, uint16_t x) { v.push_back(x & 255); v.push_back((x >> 8) & 255); }
+static void put32(std::vector<BYTE>& v, uint32_t x) { for (int i = 0; i < 4; i++) v.push_back((x >> (8 * i)) & 255); }
+static void LocalHeader(std::vector<BYTE>& h, const ZEnt& e) {
+    put32(h, 0x04034b50); put16(h, 20); put16(h, 0); put16(h, 0);
+    put16(h, e.t); put16(h, e.d); put32(h, e.crc); put32(h, e.size); put32(h, e.size);
+    put16(h, (uint16_t)e.name.size()); put16(h, 0);
+}
+static bool ZipAddFile(FILE* f, const std::wstring& path, const std::string& name, std::vector<ZEnt>& ents, uint16_t t, uint16_t d) {
+    FILE* in = _wfopen(path.c_str(), L"rb"); if (!in) return false;
+    ZEnt e; e.name = name; e.crc = 0; e.size = 0; e.t = t; e.d = d; e.offset = (uint32_t)_ftelli64(f);
+    std::vector<BYTE> h; LocalHeader(h, e);
+    fwrite(h.data(), 1, h.size(), f); fwrite(name.data(), 1, name.size(), f);
+    BYTE buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) { e.crc = CRC32(e.crc, buf, n); e.size += (uint32_t)n; fwrite(buf, 1, n, f); }
+    fclose(in);
+    int64_t end = _ftelli64(f); _fseeki64(f, e.offset + 14, SEEK_SET);
+    std::vector<BYTE> fix; put32(fix, e.crc); put32(fix, e.size); put32(fix, e.size);
+    fwrite(fix.data(), 1, fix.size(), f); _fseeki64(f, end, SEEK_SET);
+    ents.push_back(e); return true;
+}
+static bool ZipAddMem(FILE* f, const std::string& name, const std::string& data, std::vector<ZEnt>& ents, uint16_t t, uint16_t d) {
+    ZEnt e; e.name = name; e.t = t; e.d = d; e.offset = (uint32_t)_ftelli64(f);
+    e.crc = CRC32(0, (const BYTE*)data.data(), data.size()); e.size = (uint32_t)data.size();
+    std::vector<BYTE> h; LocalHeader(h, e);
+    fwrite(h.data(), 1, h.size(), f); fwrite(name.data(), 1, name.size(), f);
+    fwrite(data.data(), 1, data.size(), f); ents.push_back(e); return true;
+}
+static bool SaveAllZip(const std::wstring& outZip) {
+    if (!g_crcInit) InitCRC();
+    FILE* f = _wfopen(outZip.c_str(), L"wb"); if (!f) return false;
+    SYSTEMTIME st; GetLocalTime(&st);
+    uint16_t dd = (uint16_t)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
+    uint16_t dt = (uint16_t)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+    std::vector<ZEnt> ents;
+    for (size_t i = 0; i < g_videos.size(); i++) {
+        char nm[64]; snprintf(nm, 64, "prayer_%03u.mp4", (unsigned)(i + 1));
+        if (!ZipAddFile(f, g_videos[i], nm, ents, dt, dd)) { fclose(f); return false; }
+    }
+    std::wstring txt;
+    for (size_t i = 0; i < g_videos.size(); i++) {
+        wchar_t nm[64]; swprintf(nm, 64, L"prayer_%03u.mp4", (unsigned)(i + 1));
+        txt += std::wstring(nm) + L"  |  " + g_lines[i] + L"\r\n";
+    }
+    ZipAddMem(f, "prayer_lines.txt", "\xEF\xBB\xBF" + ToUTF8(txt), ents, dt, dd);
+    uint32_t cdOff = (uint32_t)_ftelli64(f);
+    std::vector<BYTE> cd;
+    for (auto& e : ents) {
+        put32(cd, 0x02014b50); put16(cd, 20); put16(cd, 20); put16(cd, 0); put16(cd, 0);
+        put16(cd, e.t); put16(cd, e.d); put32(cd, e.crc); put32(cd, e.size); put32(cd, e.size);
+        put16(cd, (uint16_t)e.name.size()); put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 0);
+        put32(cd, 0); put32(cd, e.offset);
+        cd.insert(cd.end(), e.name.begin(), e.name.end());
+    }
+    fwrite(cd.data(), 1, cd.size(), f);
+    std::vector<BYTE> eo;
+    put32(eo, 0x06054b50); put16(eo, 0); put16(eo, 0);
+    put16(eo, (uint16_t)ents.size()); put16(eo, (uint16_t)ents.size());
+    put32(eo, (uint32_t)cd.size()); put32(eo, cdOff); put16(eo, 0);
+    fwrite(eo.data(), 1, eo.size(), f); fclose(f); return true;
+}
+
+// ---------------- Worker: parallel CPU encoder pool (extreme bulk speed) ----------------
+struct EncResult { std::wstring path; HRESULT hr = E_FAIL; };
+static std::vector<EncResult> g_results;
+static std::atomic<size_t> g_next(0);
+static std::atomic<int> g_prog(0);
+static std::atomic<int> g_fails(0);
+
+static unsigned PoolSize() {
+    unsigned K = std::thread::hardware_concurrency();
+    if (K < 2) K = 2; if (K > 16) K = 16;
+    return K;
+}
+static void EncodeTask() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    GdiplusStartupInput gsi; ULONG_PTR gt = 0; GdiplusStartup(&gt, &gsi, nullptr);
+    for (;;) {
+        size_t i = g_next.fetch_add(1);
+        if (i >= g_lines.size() || g_cancel.load()) break;
+        Bitmap bmp(VID_W, VID_H, PixelFormat24bppRGB);
+        RenderPrayerFrame(g_lines[i], bmp);
+        std::vector<BYTE> nv12; BitmapToNV12(bmp, nv12);
+        wchar_t nm[64]; swprintf(nm, 64, L"\\prayer_%03u.mp4", (unsigned)(i + 1));
+        std::wstring path = g_runDir + nm;
+        HRESULT hr = EncodeMp4(path, nv12);
+        if (FAILED(hr)) { DeleteFileW(path.c_str()); g_results[i].hr = hr; g_results[i].path.clear(); g_fails++; }
+        else { g_results[i].hr = S_OK; g_results[i].path = path; }
+        int d = ++g_prog;
+        PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)d, (LPARAM)g_total);
+    }
+    if (gt) GdiplusShutdown(gt);
+    CoUninitialize();
+}
+static void WorkerMain() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT mhr = MFStartup(MF_VERSION);
+    if (FAILED(mhr)) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)mhr, (LPARAM)0); CoUninitialize(); return; }
+    if (g_frames.empty()) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0); MFShutdown(); CoUninitialize(); return; }
+    g_results.assign(g_lines.size(), EncResult());
+    g_next = 0; g_prog = 0; g_fails = 0;
+    unsigned K = PoolSize();
+    if ((int)K > g_total) K = (unsigned)g_total;
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < K; t++) pool.emplace_back(EncodeTask);
+    for (auto& th : pool) th.join();
+    g_videos.clear();
+    for (size_t i = 0; i < g_results.size(); i++)
+        if (SUCCEEDED(g_results[i].hr)) g_videos.push_back(g_results[i].path);
+    if (g_fails.load() > 0) {
+        HRESULT fh = E_FAIL; int fi = 0;
+        for (size_t i = 0; i < g_results.size(); i++)
+            if (FAILED(g_results[i].hr)) { fh = g_results[i].hr; fi = (int)i + 1; break; }
+        PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)fh, (LPARAM)fi);
+    } else {
+        PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)g_videos.size(), 0);
+    }
+    MFShutdown();
+    CoUninitialize();
+}
+
+// ---------------- Native system UI ----------------
+static void SetStatusText(const wchar_t* t) { SetWindowTextW(g_status, t); }
+static void UpdateProgressUI() {
+    if (g_total > 0) {
+        SendMessageW(g_progBar, PBM_SETRANGE32, 0, (LPARAM)g_total);
+        SendMessageW(g_progBar, PBM_SETPOS, (WPARAM)g_done, 0);
+        wchar_t s[160];
+        swprintf(s, 160, L"Generated %d / %d videos (%d%%)", g_done, g_total, g_done * 100 / g_total);
+        SetStatusText(s);
+    }
+}
+static void OnGenerate() {
+    if (g_busy.load()) return;
+    int len = GetWindowTextLengthW(g_edit);
+    std::wstring text(len + 1, L'\0');
+    GetWindowTextW(g_edit, &text[0], len + 1); text.resize(len);
+    auto lines = SplitLines(text);
+    if (lines.empty()) { SetStatusText(L"Please type at least one prayer line first."); return; }
+    if (g_worker.joinable()) g_worker.join();
+    g_lines = lines; g_videos.clear();
+    g_runDir = g_baseDir + L"\\run_" + std::to_wstring(GetTickCount64());
+    CreateDirectoryW(g_runDir.c_str(), nullptr);
+    g_total = (int)lines.size(); g_done = 0; g_cancel = false; g_busy = true;
+    EnableWindow(g_btnGen, FALSE); EnableWindow(g_btnSave, FALSE);
+    SendMessageW(g_progBar, PBM_SETRANGE32, 0, (LPARAM)g_total);
+    SendMessageW(g_progBar, PBM_SETPOS, 0, 0);
+    wchar_t s[128]; swprintf(s, 128, L"Generating videos (%u parallel encoders)...", PoolSize());
+    SetStatusText(s);
+    g_worker = std::thread(WorkerMain);
+}
+static void OnSave() {
+    if (g_busy.load() || g_videos.empty()) { SetStatusText(L"Generate videos first, then save."); return; }
+    wchar_t file[MAX_PATH] = L"Shorts-Generator-Videos.zip";
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"ZIP archive (*.zip)\0*.zip\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.lpstrDefExt = L"zip";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return;
+    SetStatusText(L"Saving ZIP..."); UpdateWindow(g_hwnd);
+    if (SaveAllZip(file)) {
+        wchar_t msg[160]; swprintf(msg, 160, L"Saved %u videos to ZIP.", (unsigned)g_videos.size());
+        SetStatusText(msg);
+        MessageBoxW(g_hwnd, (std::wstring(msg) + L"\n\n" + file).c_str(), L"Shorts Generator", MB_OK | MB_ICONINFORMATION);
+    } else SetStatusText(L"Could not write the ZIP file.");
+}
+static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_KEYDOWN && w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
+    if (m == WM_CHAR && w == 1) return 0;
+    return CallWindowProcW(g_editOrig, h, m, w, l);
+}
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        int mg = S(12);
+        int cw = S(700);
+        HWND lab = CreateWindowExW(0, L"STATIC", L"Prayer lines - one video per line:",
+            WS_CHILD | WS_VISIBLE, mg, mg, cw, S(16), hwnd, nullptr, g_hInst, nullptr);
+        SendMessageW(lab, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        g_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            mg, S(32), cw, S(180), hwnd, (HMENU)IDC_EDIT, g_hInst, nullptr);
+        SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        SendMessageW(g_edit, EM_SETLIMITTEXT, 0x7FFFFFFF, 0);
+        SendMessageW(g_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(6), S(6)));
+        g_editOrig = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)EditProc);
+        g_btnGen = CreateWindowExW(0, L"BUTTON", L"Generate Videos",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            mg, S(220), S(180), S(40), hwnd, (HMENU)IDC_BTN_GEN, g_hInst, nullptr);
+        SendMessageW(g_btnGen, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        g_btnSave = CreateWindowExW(0, L"BUTTON", L"Save All (ZIP)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            mg + S(192), S(220), S(180), S(40), hwnd, (HMENU)IDC_BTN_SAVE, g_hInst, nullptr);
+        SendMessageW(g_btnSave, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        g_progBar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+            WS_CHILD | WS_VISIBLE, mg, S(272), cw, S(22), hwnd, nullptr, g_hInst, nullptr);
+        g_status = CreateWindowExW(0, L"STATIC", L"Ready.",
+            WS_CHILD | WS_VISIBLE, mg, S(302), cw, S(20), hwnd, nullptr, g_hInst, nullptr);
+        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+        EnableWindow(g_btnSave, FALSE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BTN_GEN) OnGenerate();
+        else if (LOWORD(wParam) == IDC_BTN_SAVE) OnSave();
+        return 0;
+    case WM_APP_PROGRESS: {
+        g_done = (int)wParam; g_total = (int)lParam;
+        UpdateProgressUI();
+        return 0;
+    }
+    case WM_APP_DONE: {
+        g_busy = false; if (g_worker.joinable()) g_worker.join();
+        EnableWindow(g_btnGen, TRUE); EnableWindow(g_btnSave, g_videos.size() > 0);
+        wchar_t s[160]; swprintf(s, 160, L"Done! %u videos generated - click Save All (ZIP).", (unsigned)wParam);
+        SetStatusText(s);
+        return 0;
+    }
+    case WM_APP_FAIL: {
+        g_busy = false; if (g_worker.joinable()) g_worker.join();
+        EnableWindow(g_btnGen, TRUE); EnableWindow(g_btnSave, g_videos.size() > 0);
+        wchar_t s[224]; swprintf(s, 224, L"Encoder error 0x%08X on video %d. Successful videos can still be saved.", (unsigned)wParam, (int)lParam);
+        SetStatusText(s);
+        return 0;
+    }
+    case WM_CLOSE:
+        if (g_busy.load()) { g_cancel = true; if (g_worker.joinable()) g_worker.join(); g_busy = false; }
+        DestroyWindow(hwnd); return 0;
+    case WM_DESTROY:
+        DeleteTree(g_baseDir);
+        if (g_editFont) DeleteObject(g_editFont);
+        if (g_uiFont) DeleteObject(g_uiFont);
+        PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
+    g_hInst = hInstance;
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
+    InitCommonControlsEx(&icc);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT mhr = MFStartup(MF_VERSION);
+    GdiplusStartupInput gsi; GdiplusStartup(&g_gdip, &gsi, nullptr);
+    HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
+    if (!InitAssetsAndFonts()) { MessageBoxW(nullptr, L"Failed to initialize bundled fonts/assets.", L"Shorts Generator", MB_ICONERROR); return 1; }
+    if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable. On Windows 7 install KB971512 / update Windows Media.", L"Shorts Generator", MB_ICONWARNING);
+    g_uiFont = CreateFontW(-S(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_editFont = CreateFontW(-S(18), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc; wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 16, 16, 0);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"ShortsGeneratorWnd";
+    RegisterClassExW(&wc);
+    RECT r = { 0, 0, S(724), S(334) };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    AdjustWindowRect(&r, style, FALSE);
+    int ww = r.right - r.left, wh = r.bottom - r.top;
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Shorts Generator", style,
+        (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
+        ww, wh, nullptr, nullptr, hInstance, nullptr);
+    if (!g_hwnd) return 1;
+    ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd); SetFocus(g_edit);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(g_hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    if (SUCCEEDED(mhr)) MFShutdown();
+    CoUninitialize();
+    return 0;
+}

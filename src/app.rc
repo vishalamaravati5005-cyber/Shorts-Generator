@@ -1,0 +1,31 @@
+#include <windows.h>
+#include "resource.h"
+IDI_APPICON    ICON   "app.ico"
+IDR_FONT_BLACK RCDATA "Poppins-Black.ttf"
+IDR_FONT_BOLD  RCDATA "Poppins-Bold.ttf"
+IDR_BG_AAC     RCDATA "bg.aac"
+1 24 "app.manifest"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "Shorts Generator"
+      VALUE "FileDescription",  "Shorts Generator - Universal Offline Prayer Shorts"
+      VALUE "FileVersion",      "1.0.0.0"
+      VALUE "InternalName",     "ShortsGenerator"
+      VALUE "OriginalFilename", "ShortsGenerator.exe"
+      VALUE "ProductName",      "Shorts Generator"
+      VALUE "ProductVersion",   "1.0.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
