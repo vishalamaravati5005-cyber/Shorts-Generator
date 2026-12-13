@@ -67,6 +67,16 @@ static int g_total = 0, g_done = 0;
 static std::vector<BYTE> g_aac;                            // embedded ADTS stream
 static std::vector<std::pair<DWORD,DWORD>> g_frames;      // (offset,len) of raw AAC frames
 
+// ---------------- Optional backgrounds & custom music ----------------
+static int g_bgMode = 0;                        // 0 = black, 1 = solid color, 2 = images (random per video)
+static Color g_bgSolid(255, 0, 0, 0);
+static const int BG_STRIDE = 3240;              // 1080 * 3 (24bpp, 4-byte aligned)
+static std::vector<std::vector<BYTE>> g_bgRaw;  // cover-fit 1080x1920 frames
+static std::vector<size_t> g_bgPick;            // random image index per video
+static std::wstring g_musicPath;                // custom music (empty = built-in)
+static bool g_customAudio = false;
+static std::vector<BYTE> g_customPcm;           // exact 5s PCM (looped + fades)
+
 static int   S(int v)   { return MulDiv(v, g_dpi, 96); }
 static float Sf(float v){ return v * g_dpi / 96.0f; }
 
@@ -149,11 +159,13 @@ static bool InitAssetsAndFonts() {
     return true;
 }
 
-// ---------------- Rendering: ink-exact centering, fixed non-overlapping boxes ----------------
+// ---------------- Rendering: backgrounds, ink-exact centering, thick black stroke ----------------
+// Boxes (1080x1920): heading 680x200 @ y300, prayer 680x720 @ y540. Clipped, can never touch.
 static const bool PRAYER_ALIGN_TOP = true;
 static const REAL LINE_SPACING_EM = 1.30f;
-static const ARGB HEADING_ARGB    = 0xFFFFFF00u;  // yellow heading
-static const ARGB PRAYER_ARGB     = 0xFFFFFFFFu;  // white prayer
+static const ARGB HEADING_ARGB    = 0xFFFFFFFFu;  // white heading (black stroke)
+static const ARGB PRAYER_ARGB     = 0xFFFFFFFFu;  // white prayer  (black stroke)
+static const REAL STROKE_EM       = 0.10f;        // stroke width = em * this
 
 struct TLine { std::wstring text; RectF ink; };
 
@@ -242,7 +254,8 @@ static bool LayoutBlock(Graphics& g, const std::wstring& text, REAL em, FontFami
     }
     if (out.empty()) return false;
     unionTop = top; unionH = bot - top;
-    return (widest <= maxW + 0.5f) && (unionH > 0.f) && (unionH <= maxH + 0.5f);
+    REAL margin = em * (STROKE_EM + 0.02f);   // reserve stroke space so text never overflows
+    return (widest + margin <= maxW + 0.5f) && (unionH + margin <= maxH + 0.5f) && (unionH > 0.f);
 }
 static REAL FitBlock(Graphics& g, const std::wstring& text, FontFamily* fam, StringFormat* fmt,
                      REAL maxW, REAL maxH, bool wrap, REAL hiStart,
@@ -271,7 +284,9 @@ static void DrawBlock(Graphics& g, const RectF& box, const std::vector<TLine>& l
                       StringFormat* fmt, REAL unionTop, REAL unionH, REAL lineH,
                       bool topAlign, bool useDrawString, ARGB argb) {
     g.SetClip(box);
-    SolidBrush brush((ARGB)argb);
+    SolidBrush fill((ARGB)argb);
+    SolidBrush black(Color(255, 0, 0, 0));
+    REAL sw = max(2.f, em * STROKE_EM);       // thick black stroke
     REAL offY = topAlign ? (box.Y - unionTop)
                          : (box.Y + (box.Height - unionH) * 0.5f - unionTop);
     Font f(fam, em, FontStyleRegular, UnitPixel);
@@ -280,25 +295,45 @@ static void DrawBlock(Graphics& g, const RectF& box, const std::vector<TLine>& l
         REAL ox = box.X + (box.Width - tl.ink.Width) * 0.5f - tl.ink.X;
         REAL oy = offY + (REAL)i * lineH;
         if (useDrawString) {
-            g.DrawString(tl.text.c_str(), (INT)tl.text.size(), &f, PointF(ox, oy), fmt, &brush);
+            // complex scripts fallback: offset ring = pseudo-stroke
+            REAL o1 = sw * 0.7f, o2 = sw * 0.5f;
+            const REAL dxs[8] = { o1, -o1, 0.f, 0.f, o2, o2, -o2, -o2 };
+            const REAL dys[8] = { 0.f, 0.f, o1, -o1, o2, -o2, o2, -o2 };
+            for (int k = 0; k < 8; k++)
+                g.DrawString(tl.text.c_str(), (INT)tl.text.size(), &f, PointF(ox + dxs[k], oy + dys[k]), fmt, &black);
+            g.DrawString(tl.text.c_str(), (INT)tl.text.size(), &f, PointF(ox, oy), fmt, &fill);
         } else {
             GraphicsPath path;
             path.AddString(tl.text.c_str(), (INT)tl.text.size(), fam, FontStyleRegular, em, PointF(ox, oy), fmt);
-            g.FillPath(&brush, &path);
+            Pen pen(Color(255, 0, 0, 0), sw);
+            pen.SetLineJoin(LineJoinRound);
+            g.DrawPath(&pen, &path);          // black stroke first
+            g.FillPath(&fill, &path);         // white fill on top
         }
     }
     g.ResetClip();
 }
-static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp) {
+static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp, int vidIdx) {
     Graphics g(&bmp);
     g.SetPageUnit(UnitPixel);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetCompositingQuality(CompositingQualityHighQuality);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    g.Clear(Color(255, 0, 0, 0));
-    StringFormat* fmt = TightFmt();
 
+    // ---- background: images (random per video) / solid color / black ----
+    if (g_bgMode == 2 && !g_bgRaw.empty() && vidIdx >= 0) {
+        size_t bi = g_bgPick.empty() ? 0 : g_bgPick[(size_t)vidIdx % g_bgPick.size()];
+        bi %= g_bgRaw.size();
+        Bitmap bgw(VID_W, VID_H, BG_STRIDE, PixelFormat24bppRGB, (BYTE*)g_bgRaw[bi].data());
+        g.DrawImage(&bgw, 0, 0, VID_W, VID_H);
+    } else if (g_bgMode == 1) {
+        g.Clear(g_bgSolid);
+    } else {
+        g.Clear(Color(255, 0, 0, 0));
+    }
+
+    StringFormat* fmt = TightFmt();
     std::vector<TLine> hl; REAL ht = 0.f, hh = 0.f, hls = 0.f;
     REAL hEm = FitBlock(g, L"TODAY PRAYER", g_famBlack, fmt,
                         HEAD_RECT.Width, HEAD_RECT.Height, false, 220.f, hl, ht, hh, hls);
@@ -308,7 +343,6 @@ static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp) {
     REAL pEm = FitBlock(g, line, g_famBold, fmt,
                         PRAY_RECT.Width, PRAY_RECT.Height, true, 140.f, pl, pt, ph, pls);
     DrawBlock(g, PRAY_RECT, pl, pEm, g_famBold, fmt, pt, ph, pls, PRAYER_ALIGN_TOP, NeedsDrawString(line), PRAYER_ARGB);
-
     delete fmt;
 }
 static void BitmapToNV12(Bitmap& bmp, std::vector<BYTE>& out) {
@@ -338,7 +372,50 @@ static void BitmapToNV12(Bitmap& bmp, std::vector<BYTE>& out) {
     bmp.UnlockBits(&bd);
 }
 
-// ---------------- Encode: MP4 / H.264 + pre-encoded AAC mux (Win7-safe) ----------------
+// ---------------- Audio: decode custom music -> exact 5s PCM (loop + fades) ----------------
+static HRESULT DecodeToPcm(const std::wstring& path, std::vector<BYTE>& pcm) {
+    ComPtr<IMFSourceReader> rd;
+    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &rd); if (FAILED(hr)) return hr;
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    ComPtr<IMFMediaType> mt; MFCreateMediaType(&mt);
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+    mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+    mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+    mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, A_CH * 2);
+    mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, A_RATE * A_CH * 2);
+    hr = rd->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, mt.Get());
+    if (FAILED(hr)) return hr;
+    for (;;) {
+        DWORD flags = 0; ComPtr<IMFSample> s;
+        hr = rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &s);
+        if (FAILED(hr)) return hr;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (!s) continue;
+        ComPtr<IMFMediaBuffer> buf; s->ConvertToContiguousBuffer(&buf);
+        BYTE* p = nullptr; DWORD len = 0; buf->Lock(&p, nullptr, &len);
+        pcm.insert(pcm.end(), p, p + len); buf->Unlock();
+    }
+    return S_OK;
+}
+static bool BuildCustomAudio() {
+    std::vector<BYTE> raw;
+    if (FAILED(DecodeToPcm(g_musicPath, raw)) || raw.empty()) return false;
+    const size_t NEED = (size_t)A_RATE * A_CH * 2 * DUR_S;
+    g_customPcm.assign(NEED, 0);
+    size_t pos = 0;
+    while (pos < NEED) { size_t n = min(NEED - pos, raw.size()); memcpy(g_customPcm.data() + pos, raw.data(), n); pos += n; }
+    int16_t* smp = (int16_t*)g_customPcm.data(); size_t total = NEED / 2;
+    size_t fi = (size_t)(A_RATE * 0.05) * A_CH, fo = (size_t)(A_RATE * 0.30) * A_CH;
+    for (size_t i = 0; i < fi && i < total; i++) smp[i] = (int16_t)(smp[i] * (double)i / fi);
+    for (size_t i = 0; i < fo && i < total; i++) { size_t idx = total - 1 - i; smp[idx] = (int16_t)(smp[idx] * (double)i / fo); }
+    g_customAudio = true;
+    return true;
+}
+
+// ---------------- Encode: MP4 / H.264 + audio (built-in AAC passthrough OR custom music) ----------------
 static HRESULT WriteBufSample(IMFSinkWriter* w, DWORD stream, const BYTE* data, DWORD len, LONGLONG t, LONGLONG d) {
     ComPtr<IMFSample> s; HRESULT hr = MFCreateSample(&s); if (FAILED(hr)) return hr;
     ComPtr<IMFMediaBuffer> b; hr = MFCreateMemoryBuffer(len, &b); if (FAILED(hr)) return hr;
@@ -372,21 +449,47 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
     vi->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     hr = w->SetInputMediaType(vs, vi.Get(), nullptr); if (FAILED(hr)) return hr;
 
-    // AAC passthrough stream: pre-encoded frames, AudioSpecificConfig = AAC-LC 44100 stereo
-    static const UINT8 asc[2] = { 0x12, 0x10 };
-    ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
-    ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-    ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-    ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-    ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
-    ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
-    ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
-    ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
-    ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
-    ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
-    hr = ao->SetBlob(MF_MT_USER_DATA, asc, 2); if (FAILED(hr)) return hr;
-    DWORD as = 0; hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
-    hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
+    bool custom = g_customAudio && !g_customPcm.empty();
+    DWORD as = 0;
+    if (custom) {
+        // runtime AAC encode from PCM (Windows 8+; built-in path below covers Windows 7)
+        ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
+        ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
+        ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+        ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+        hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
+        ComPtr<IMFMediaType> ai; MFCreateMediaType(&ai);
+        ai->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        ai->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        ai->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        ai->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+        ai->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+        ai->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, A_CH * 2);
+        ai->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, A_RATE * A_CH * 2);
+        hr = w->SetInputMediaType(as, ai.Get(), nullptr); if (FAILED(hr)) return hr;
+    } else {
+        // built-in music: pre-encoded AAC frames muxed directly (works on Windows 7+)
+        static const UINT8 asc[2] = { 0x12, 0x10 };
+        ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
+        ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+        ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+        ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+        hr = ao->SetBlob(MF_MT_USER_DATA, asc, 2); if (FAILED(hr)) return hr;
+        hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
+        hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
+    }
 
     hr = w->BeginWriting(); if (FAILED(hr)) return hr;
     const LONGLONG fd = 10000000LL / FPS;
@@ -395,13 +498,27 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
         hr = WriteBufSample(w.Get(), vs, nv12.data(), (DWORD)nv12.size(), i * fd, fd);
         if (FAILED(hr)) return hr;
     }
-    const LONGLONG adur = (LONGLONG)1024 * 10000000LL / A_RATE;
-    LONGLONG atime = 0;
-    for (size_t k = 0; k < g_frames.size(); k++) {
-        if (g_cancel.load()) return E_ABORT;
-        hr = WriteBufSample(w.Get(), as, g_aac.data() + g_frames[k].first, g_frames[k].second, atime, adur);
-        if (FAILED(hr)) return hr;
-        atime += adur;
+    if (custom) {
+        const DWORD chunk = A_RATE * A_CH * 2 / 10;
+        const LONGLONG bps = A_RATE * A_CH * 2;
+        size_t apos = 0;
+        while (apos < g_customPcm.size()) {
+            if (g_cancel.load()) return E_ABORT;
+            DWORD n = (DWORD)min((size_t)chunk, g_customPcm.size() - apos);
+            hr = WriteBufSample(w.Get(), as, g_customPcm.data() + apos, n,
+                (LONGLONG)apos * 10000000LL / bps, (LONGLONG)n * 10000000LL / bps);
+            if (FAILED(hr)) return hr;
+            apos += n;
+        }
+    } else {
+        const LONGLONG adur = (LONGLONG)1024 * 10000000LL / A_RATE;
+        LONGLONG atime = 0;
+        for (size_t k = 0; k < g_frames.size(); k++) {
+            if (g_cancel.load()) return E_ABORT;
+            hr = WriteBufSample(w.Get(), as, g_aac.data() + g_frames[k].first, g_frames[k].second, atime, adur);
+            if (FAILED(hr)) return hr;
+            atime += adur;
+        }
     }
     return w->Finalize();
 }
@@ -491,7 +608,7 @@ static void EncodeTask() {
         size_t i = g_next.fetch_add(1);
         if (i >= g_lines.size() || g_cancel.load()) break;
         Bitmap bmp(VID_W, VID_H, PixelFormat24bppRGB);
-        RenderPrayerFrame(g_lines[i], bmp);
+        RenderPrayerFrame(g_lines[i], bmp, (int)i);
         std::vector<BYTE> nv12; BitmapToNV12(bmp, nv12);
         wchar_t nm[64]; swprintf(nm, 64, L"\\prayer_%03u.mp4", (unsigned)(i + 1));
         std::wstring path = g_runDir + nm;
@@ -508,7 +625,18 @@ static void WorkerMain() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT mhr = MFStartup(MF_VERSION);
     if (FAILED(mhr)) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)mhr, (LPARAM)0); CoUninitialize(); return; }
-    if (g_frames.empty()) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0); MFShutdown(); CoUninitialize(); return; }
+    if (!g_musicPath.empty()) {
+        if (!BuildCustomAudio()) {
+            PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)MF_E_UNSUPPORTED_FORMAT, (LPARAM)0);
+            MFShutdown(); CoUninitialize(); return;
+        }
+    } else {
+        g_customAudio = false;
+    }
+    if (!g_customAudio && g_frames.empty()) {
+        PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0);
+        MFShutdown(); CoUninitialize(); return;
+    }
     g_results.assign(g_lines.size(), EncResult());
     g_next = 0; g_prog = 0; g_fails = 0;
     unsigned K = PoolSize();
@@ -531,34 +659,39 @@ static void WorkerMain() {
     CoUninitialize();
 }
 
-// ---------------- UI: red & black, rounded corners, compact, auto-aligned ----------------
-// Every control position is computed from one grid (UI margin + spacing) -> always aligned.
-static const int UI_W = 560, UI_H = 316;
+// ---------------- UI: red & black, rounded, compact, auto-aligned + OPTIONS ----------------
+static const int UI_W = 560, UI_H = 360;
 static HBRUSH g_editBg = nullptr;
 static bool g_canSave = false;
 static int g_hover = 0, g_pressBtn = 0;
 static bool g_tracking = false;
-static std::wstring g_statusText = L"Ready - paste prayer lines, then Generate (or press Enter).";
+static std::wstring g_statusText = L"Ready - paste lines, set options, then Generate (Enter works too).";
 static Color g_statusColor(255, 255, 255, 255);
 
-struct UiRects { RectF hdr, bord, edit, gen, save, prog, row, status; };
+struct UiRects { RectF hdr, bord, edit, imgs, color, music, reset, gen, save, prog, row, status; };
 static UiRects ComputeUI() {
     UiRects u;
     REAL M = Sf(16.f), CW = Sf(UI_W - 32);
     u.hdr    = RectF(M, Sf(14.f), CW, Sf(20.f));
     u.bord   = RectF(M, Sf(42.f), CW, Sf(150.f));
     u.edit   = RectF(M + Sf(3.f), Sf(45.f), CW - Sf(6.f), Sf(144.f));
-    REAL bw = (CW - Sf(12.f)) / 2.f, by = Sf(204.f), bh = Sf(36.f);
+    REAL gap = Sf(10.f), ow = (CW - gap * 3.f) / 4.f, oy = Sf(204.f), oh = Sf(30.f);
+    u.imgs   = RectF(M, oy, ow, oh);
+    u.color  = RectF(M + (ow + gap) * 1.f, oy, ow, oh);
+    u.music  = RectF(M + (ow + gap) * 2.f, oy, ow, oh);
+    u.reset  = RectF(M + (ow + gap) * 3.f, oy, ow, oh);
+    REAL bw = (CW - Sf(12.f)) / 2.f, by = Sf(246.f), bh = Sf(36.f);
     u.gen    = RectF(M, by, bw, bh);
     u.save   = RectF(M + bw + Sf(12.f), by, bw, bh);
-    u.prog   = RectF(M, Sf(252.f), CW, Sf(10.f));
-    u.row    = RectF(M, Sf(268.f), CW, Sf(16.f));
-    u.status = RectF(M, Sf(290.f), CW, Sf(16.f));
+    u.prog   = RectF(M, Sf(294.f), CW, Sf(10.f));
+    u.row    = RectF(M, Sf(310.f), CW, Sf(16.f));
+    u.status = RectF(M, Sf(332.f), CW, Sf(16.f));
     return u;
 }
 static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
     GraphicsPath* p = new GraphicsPath(); REAL d = rad * 2.f;
     if (d > r.Width) d = r.Width; if (d > r.Height) d = r.Height;
+    if (d < 1.f) d = 1.f;
     p->AddArc(r.X, r.Y, d, d, 180.f, 90.f);
     p->AddArc(r.GetRight() - d, r.Y, d, d, 270.f, 90.f);
     p->AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0.f, 90.f);
@@ -597,7 +730,32 @@ static void DrawVBtn(Graphics& g, const RectF& r, const wchar_t* label, bool ena
     }
     g.DrawString(label, -1, &f, RectF(x + iconW + gap, r.Y, bb.Width + 4.f, r.Height), &sf, &tb);
 }
-
+static void DrawOptBtn(Graphics& g, const RectF& r, const std::wstring& label, bool active, bool hover, bool hasSwatch, Color swatch) {
+    GraphicsPath* p = RoundRectPath(r, r.Height / 2.f);
+    if (active) {
+        LinearGradientBrush br(r, Color(255, 255, 45, 64), Color(255, 160, 10, 24), LinearGradientModeHorizontal);
+        g.FillPath(&br, p);
+        if (hover) { SolidBrush hl(Color(50, 255, 255, 255)); g.FillPath(&hl, p); }
+    } else {
+        SolidBrush dk(Color(255, hover ? 34 : 26, hover ? 34 : 26, hover ? 34 : 26)); g.FillPath(&dk, p);
+        Pen bo(Color(255, hover ? 255 : 150, 29, 46), Sf(1.2f)); g.DrawPath(&bo, p);
+    }
+    delete p;
+    Font f(&g_famBold[0], Sf(10.5f), FontStyleRegular, UnitPixel);
+    StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
+    RectF bb; g.MeasureString(label.c_str(), -1, &f, PointF(0.f, 0.f), &sf, &bb);
+    REAL pad = hasSwatch ? Sf(18.f) : 0.f;
+    REAL x = r.X + (r.Width - (pad + bb.Width)) / 2.f;
+    if (hasSwatch) {
+        RectF sw(x, r.Y + (r.Height - Sf(12.f)) / 2.f, Sf(12.f), Sf(12.f));
+        GraphicsPath* sp = RoundRectPath(sw, Sf(3.f));
+        SolidBrush sb(swatch); g.FillPath(&sb, sp);
+        Pen wp(Color(255, 255, 255, 255), 1.f); g.DrawPath(&wp, sp);
+        delete sp;
+    }
+    SolidBrush tb(Color(255, 255, 255, 255));
+    g.DrawString(label.c_str(), -1, &f, RectF(x + pad, r.Y, bb.Width + 2.f, r.Height), &sf, &tb);
+}
 static void PaintUI(HDC hdc) {
     RECT rc; GetClientRect(g_hwnd, &rc); int w = rc.right, h = rc.bottom;
     if (w < 8 || h < 8) return;
@@ -610,7 +768,6 @@ static void PaintUI(HDC hdc) {
     LinearGradientBrush bg(Rect(0, 0, w, h), Color(255, 18, 18, 18), Color(255, 5, 5, 5), LinearGradientModeVertical);
     g.FillRectangle(&bg, 0, 0, w, h);
 
-    // header: red accent bar + title + spec (right)
     GraphicsPath* ab = RoundRectPath(RectF(u.hdr.X, u.hdr.Y + Sf(1.f), Sf(4.f), u.hdr.Height - Sf(2.f)), Sf(2.f));
     SolidBrush red(Color(255, 225, 29, 46)); g.FillPath(&red, ab); delete ab;
     Font fT(&g_famBlack[0], Sf(15.f), FontStyleRegular, UnitPixel);
@@ -622,15 +779,21 @@ static void PaintUI(HDC hdc) {
     StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
     g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264 \u2022 OFFLINE", -1, &fS, u.hdr, &sfR, &dim);
 
-    // input border (rounded, red)
     Pen border(Color(255, 225, 29, 46), Sf(1.5f));
     GraphicsPath* bp = RoundRectPath(u.bord, Sf(10.f)); g.DrawPath(&border, bp); delete bp;
 
-    // buttons (rounded pills)
+    // options row
+    wchar_t imgLabel[48];
+    if (g_bgMode == 2 && !g_bgRaw.empty()) swprintf(imgLabel, 48, L"Images \u00B7 %u", (unsigned)g_bgRaw.size());
+    else wcscpy_s(imgLabel, L"Images");
+    DrawOptBtn(g, u.imgs, imgLabel, g_bgMode == 2, g_hover == 3, false, Color());
+    DrawOptBtn(g, u.color, L"Color", g_bgMode == 1, g_hover == 4, true, g_bgSolid);
+    DrawOptBtn(g, u.music, g_musicPath.empty() ? L"Music" : L"Music \u2713", !g_musicPath.empty(), g_hover == 5, false, Color());
+    DrawOptBtn(g, u.reset, L"Reset", false, g_hover == 6, false, Color());
+
     DrawVBtn(g, u.gen, L"Generate Videos", !g_busy.load(), g_hover == 1, g_pressBtn == 1, true);
     DrawVBtn(g, u.save, L"Save All (ZIP)", g_canSave && !g_busy.load(), g_hover == 2, g_pressBtn == 2, false);
 
-    // slim rounded progress bar
     GraphicsPath* tp = RoundRectPath(u.prog, u.prog.Height / 2.f);
     SolidBrush trk(Color(255, 29, 29, 29)); g.FillPath(&trk, tp); delete tp;
     float frac = g_total > 0 ? (float)g_done / (float)g_total : 0.f;
@@ -648,7 +811,6 @@ static void PaintUI(HDC hdc) {
     g.DrawString(lt, -1, &fR, u.row, &sfL, &rowC);
     g.DrawString(rt, -1, &fR, u.row, &sfR, &rowC);
 
-    // status line
     Font fSt(&g_famBold[0], Sf(11.f), FontStyleRegular, UnitPixel);
     SolidBrush stB(g_statusColor);
     StringFormat sfE; sfE.SetTrimming(StringTrimmingEllipsisCharacter); sfE.SetFormatFlags(StringFormatFlagsNoWrap);
@@ -657,6 +819,85 @@ static void PaintUI(HDC hdc) {
     Graphics scr(hdc); scr.DrawImage(&buf, 0, 0);
 }
 
+// ---------------- Option handlers ----------------
+static void OnPickImages() {
+    if (g_busy.load()) return;
+    static std::vector<wchar_t> buf; buf.assign(65536, 0);
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All files\0*.*\0";
+    ofn.lpstrFile = buf.data(); ofn.nMaxFile = (DWORD)buf.size();
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"Select background image(s)";
+    if (!GetOpenFileNameW(&ofn)) return;
+    std::vector<std::wstring> picks;
+    const wchar_t* p = buf.data();
+    if (p[wcslen(p) + 1] == 0) picks.push_back(p);
+    else {
+        std::wstring dir = p; p += dir.size() + 1;
+        while (*p) { std::wstring f = p; picks.push_back(dir + L"\\" + f); p += f.size() + 1; }
+    }
+    int loaded = 0;
+    for (size_t k = 0; k < picks.size(); k++) {
+        Bitmap tmp(picks[k].c_str());
+        if (tmp.GetLastStatus() != Ok || tmp.GetWidth() < 8 || tmp.GetHeight() < 8) continue;
+        Bitmap cv(VID_W, VID_H, PixelFormat24bppRGB);
+        Graphics cg(&cv);
+        cg.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        cg.SetPixelOffsetMode(PixelOffsetModeHalf);
+        REAL iw = (REAL)tmp.GetWidth(), ih = (REAL)tmp.GetHeight();
+        REAL sc = max((REAL)VID_W / iw, (REAL)VID_H / ih);
+        REAL dw = iw * sc, dh = ih * sc;
+        cg.DrawImage(&tmp, RectF(((REAL)VID_W - dw) / 2.f, ((REAL)VID_H - dh) / 2.f, dw, dh), 0.f, 0.f, iw, ih, UnitPixel, nullptr);
+        Rect rr(0, 0, VID_W, VID_H); BitmapData bd;
+        if (cv.LockBits(&rr, ImageLockModeRead, PixelFormat24bppRGB, &bd) != Ok) continue;
+        std::vector<BYTE> raw((size_t)VID_H * (size_t)BG_STRIDE);
+        const BYTE* src = (const BYTE*)bd.Scan0;
+        for (int y = 0; y < VID_H; y++) memcpy(raw.data() + (size_t)y * BG_STRIDE, src + (size_t)y * bd.Stride, (size_t)VID_W * 3);
+        cv.UnlockBits(&bd);
+        g_bgRaw.push_back(std::move(raw));
+        loaded++;
+    }
+    if (loaded > 0) {
+        g_bgMode = 2;
+        wchar_t s[160]; swprintf(s, 160, L"Background: %u image(s) - each video randomly picks one.", (unsigned)g_bgRaw.size());
+        SetStatus(s, Color(255, 255, 255, 255));
+    } else SetStatus(L"No valid images could be loaded.", Color(255, 255, 82, 82));
+}
+static void OnPickColor() {
+    if (g_busy.load()) return;
+    static COLORREF cust[16] = {0};
+    CHOOSECOLORW cc = { sizeof(cc) };
+    cc.hwndOwner = g_hwnd;
+    cc.rgbResult = RGB((BYTE)g_bgSolid.GetR(), (BYTE)g_bgSolid.GetG(), (BYTE)g_bgSolid.GetB());
+    cc.lpCustColors = cust;
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if (!ChooseColorW(&cc)) return;
+    g_bgSolid = Color(255, GetRValue(cc.rgbResult), GetGValue(cc.rgbResult), GetBValue(cc.rgbResult));
+    g_bgMode = 1;
+    SetStatus(L"Background: solid color - applied to every video.", Color(255, 255, 255, 255));
+}
+static void OnPickMusic() {
+    if (g_busy.load()) return;
+    wchar_t file[MAX_PATH] = {0};
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Audio\0*.mp3;*.wav;*.m4a;*.wma\0All files\0*.*\0";
+    ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"Select background music";
+    if (!GetOpenFileNameW(&ofn)) return;
+    g_musicPath = file;
+    const wchar_t* nm = wcsrchr(file, L'\\'); nm = nm ? nm + 1 : file;
+    wchar_t s[256]; swprintf(s, 256, L"Music: %.60s - used for all videos.", nm);
+    SetStatus(s, Color(255, 255, 255, 255));
+}
+static void OnResetOptions() {
+    if (g_busy.load()) return;
+    g_bgRaw.clear(); g_bgPick.clear(); g_bgMode = 0;
+    g_musicPath.clear(); g_customAudio = false; g_customPcm.clear();
+    SetStatus(L"Options reset - black background, built-in music.", Color(255, 255, 255, 255));
+}
 static void OnGenerate() {
     if (g_busy.load()) return;
     int len = GetWindowTextLengthW(g_edit);
@@ -669,7 +910,13 @@ static void OnGenerate() {
     g_runDir = g_baseDir + L"\\run_" + std::to_wstring(GetTickCount64());
     CreateDirectoryW(g_runDir.c_str(), nullptr);
     g_total = (int)lines.size(); g_done = 0; g_cancel = false; g_busy = true; g_canSave = false;
-    wchar_t s[128]; swprintf(s, 128, L"Generating %d videos with %u parallel encoders...", g_total, PoolSize());
+    g_bgPick.clear();
+    if (g_bgMode == 2 && !g_bgRaw.empty()) {
+        srand((unsigned)(GetTickCount64() & 0xFFFFFFFFu));
+        g_bgPick.resize(lines.size());
+        for (size_t i = 0; i < lines.size(); i++) g_bgPick[i] = (size_t)rand() % g_bgRaw.size();
+    }
+    wchar_t s[160]; swprintf(s, 160, L"Generating %d videos with %u parallel encoders...", g_total, PoolSize());
     SetStatus(s, Color(255, 255, 255, 255));
     g_worker = std::thread(WorkerMain);
 }
@@ -691,10 +938,16 @@ static void OnSave() {
 }
 static int HitBtn(const POINT& pt) {
     UiRects u = ComputeUI();
-    if (pt.x >= (LONG)u.gen.X && pt.x <= (LONG)u.gen.GetRight() && pt.y >= (LONG)u.gen.Y && pt.y <= (LONG)u.gen.GetBottom())
-        return g_busy.load() ? 0 : 1;
-    if (pt.x >= (LONG)u.save.X && pt.x <= (LONG)u.save.GetRight() && pt.y >= (LONG)u.save.Y && pt.y <= (LONG)u.save.GetBottom())
-        return (g_canSave && !g_busy.load()) ? 2 : 0;
+    auto inR = [&](const RectF& r) {
+        return pt.x >= (LONG)r.X && pt.x <= (LONG)r.GetRight() && pt.y >= (LONG)r.Y && pt.y <= (LONG)r.GetBottom();
+    };
+    if (inR(u.gen))  return g_busy.load() ? 0 : 1;
+    if (inR(u.save)) return (g_canSave && !g_busy.load()) ? 2 : 0;
+    if (g_busy.load()) return 0;
+    if (inR(u.imgs))  return 3;
+    if (inR(u.color)) return 4;
+    if (inR(u.music)) return 5;
+    if (inR(u.reset)) return 6;
     return 0;
 }
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -753,7 +1006,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int hb = HitBtn(pt);
             int fire = g_pressBtn; g_pressBtn = 0; ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
-            if (hb == fire) { if (fire == 1) OnGenerate(); else OnSave(); }
+            if (hb == fire) {
+                if (fire == 1) OnGenerate();
+                else if (fire == 2) OnSave();
+                else if (fire == 3) OnPickImages();
+                else if (fire == 4) OnPickColor();
+                else if (fire == 5) OnPickMusic();
+                else if (fire == 6) OnResetOptions();
+            }
         }
         return 0;
     }
@@ -771,7 +1031,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_FAIL: {
         g_busy = false; if (g_worker.joinable()) g_worker.join();
         g_canSave = g_videos.size() > 0;
-        wchar_t s[224]; swprintf(s, 224, L"Encoder error 0x%08X on video %d. Completed videos can still be saved.", (unsigned)wParam, (int)lParam);
+        wchar_t s[256];
+        if (g_customAudio)
+            swprintf(s, 256, L"Custom music failed (0x%08X). Custom music needs Windows 8+. Built-in music works on all versions.", (unsigned)wParam);
+        else if (wParam == (WPARAM)MF_E_UNSUPPORTED_FORMAT)
+            swprintf(s, 256, L"Could not decode the selected music file. Try MP3 or WAV.");
+        else
+            swprintf(s, 256, L"Encoder error 0x%08X on video %d. Completed videos can still be saved.", (unsigned)wParam, (int)lParam);
         SetStatus(s, Color(255, 255, 82, 82));
         return 0;
     }
@@ -799,7 +1065,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     GdiplusStartupInput gsi; GdiplusStartup(&g_gdip, &gsi, nullptr);
     HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
     if (!InitAssetsAndFonts()) { MessageBoxW(nullptr, L"Failed to initialize bundled fonts/assets.", L"Shorts Generator", MB_ICONERROR); return 1; }
-    if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable. On Windows 7 install the latest Windows updates.", L"Shorts Generator", MB_ICONWARNING);
+    if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable.", L"Shorts Generator", MB_ICONWARNING);
     g_editFont = CreateFontW(-S(15), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Poppins");
     g_editBg = CreateSolidBrush(RGB(21, 21, 21));
