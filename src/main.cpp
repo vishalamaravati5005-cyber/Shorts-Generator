@@ -702,38 +702,34 @@ static void WorkerMain() {
     CoUninitialize();
 }
 
-// ---------------- UI: SMALL FLAT - solid colors, no gradients, rounded ----------------
-static const int UI_W = 460, UI_H = 308, UI_TITLE = 36;
+// ---------------- UI: 1000x250 rounded bar - flat, dropdown menus ----------------
+static const int UI_W = 1000, UI_H = 250;
 static HBRUSH g_editBg = nullptr;
 static bool g_canSave = false;
 static int g_hover = 0, g_pressBtn = 0;
 static bool g_tracking = false;
+static int g_menuOpen = 0;    // 0 none, 1 background, 2 music
 static std::wstring g_statusText = L"Ready - paste lines, set options, then Generate.";
 static Color g_statusColor(255, 255, 255, 255);
 
-struct UiRects { RectF bar, sub, minb, closeb, bord, edit, imgs, color, music, reset, gen, save, prog, row, status; };
+struct UiRects { RectF dot, title, spec, minb, closeb, bord, edit, bgn, mus, gen, save, prog, row, summ, status; };
 static UiRects ComputeUI() {
     UiRects u;
-    REAL M = Sf(12.f), CW = Sf(UI_W - 24);
-    u.bar    = RectF(0.f, 0.f, Sf(UI_W), Sf(UI_TITLE));
-    REAL tbw = Sf(40.f);
-    u.closeb = RectF(Sf(UI_W) - tbw, 0.f, tbw, Sf(UI_TITLE));
-    u.minb   = RectF(Sf(UI_W) - tbw * 2.f, 0.f, tbw, Sf(UI_TITLE));
-    u.sub    = RectF(M, 0.f, u.minb.X - M - Sf(6.f), Sf(UI_TITLE));
-    REAL y0 = Sf(48.f);
-    u.bord   = RectF(M, y0, CW, Sf(110.f));
-    u.edit   = RectF(M + Sf(3.f), y0 + Sf(3.f), CW - Sf(6.f), Sf(104.f));
-    REAL gap = Sf(8.f), ow = (CW - gap * 3.f) / 4.f, oy = y0 + Sf(122.f);
-    u.imgs   = RectF(M, oy, ow, Sf(26.f));
-    u.color  = RectF(M + (ow + gap) * 1.f, oy, ow, Sf(26.f));
-    u.music  = RectF(M + (ow + gap) * 2.f, oy, ow, Sf(26.f));
-    u.reset  = RectF(M + (ow + gap) * 3.f, oy, ow, Sf(26.f));
-    REAL bw = (CW - Sf(10.f)) / 2.f, by = oy + Sf(38.f);
-    u.gen    = RectF(M, by, bw, Sf(32.f));
-    u.save   = RectF(M + bw + Sf(10.f), by, bw, Sf(32.f));
-    u.prog   = RectF(M, by + Sf(44.f), CW, Sf(6.f));
-    u.row    = RectF(M, by + Sf(58.f), CW, Sf(14.f));
-    u.status = RectF(M, by + Sf(76.f), CW, Sf(14.f));
+    u.dot    = RectF(Sf(16.f), Sf(26.f), Sf(12.f), Sf(12.f));
+    u.title  = RectF(Sf(36.f), Sf(20.f), Sf(170.f), Sf(26.f));
+    u.spec   = RectF(Sf(16.f), Sf(54.f), Sf(190.f), Sf(14.f));
+    u.minb   = RectF(Sf(902.f), Sf(8.f), Sf(44.f), Sf(26.f));
+    u.closeb = RectF(Sf(950.f), Sf(8.f), Sf(44.f), Sf(26.f));
+    u.bord   = RectF(Sf(220.f), Sf(20.f), Sf(400.f), Sf(210.f));
+    u.edit   = RectF(Sf(223.f), Sf(23.f), Sf(394.f), Sf(204.f));
+    u.bgn    = RectF(Sf(634.f), Sf(40.f), Sf(170.f), Sf(36.f));
+    u.mus    = RectF(Sf(816.f), Sf(40.f), Sf(170.f), Sf(36.f));
+    u.gen    = RectF(Sf(634.f), Sf(86.f), Sf(220.f), Sf(44.f));
+    u.save   = RectF(Sf(866.f), Sf(86.f), Sf(120.f), Sf(44.f));
+    u.prog   = RectF(Sf(634.f), Sf(142.f), Sf(352.f), Sf(8.f));
+    u.row    = RectF(Sf(634.f), Sf(158.f), Sf(352.f), Sf(14.f));
+    u.summ   = RectF(Sf(634.f), Sf(180.f), Sf(352.f), Sf(14.f));
+    u.status = RectF(Sf(634.f), Sf(202.f), Sf(352.f), Sf(16.f));
     return u;
 }
 static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
@@ -747,6 +743,26 @@ static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
     p->CloseFigure(); return p;
 }
 static void SetStatus(const std::wstring& t, Color c) { g_statusText = t; g_statusColor = c; InvalidateRect(g_hwnd, nullptr, FALSE); }
+static RectF MenuRect(int menu) {
+    UiRects u = ComputeUI();
+    if (menu == 1) return RectF(u.bgn.X, u.bgn.GetBottom() + Sf(6.f), Sf(190.f), Sf(6.f + 3.f * 32.f + 6.f));
+    if (menu == 2) return RectF(u.mus.GetRight() - Sf(190.f), u.mus.GetBottom() + Sf(6.f), Sf(190.f), Sf(6.f + 2.f * 32.f + 6.f));
+    return RectF(0.f, 0.f, 0.f, 0.f);
+}
+static RectF MenuItemRect(int menu, int idx) {
+    RectF m = MenuRect(menu);
+    return RectF(m.X + Sf(6.f), m.Y + Sf(6.f) + (REAL)idx * Sf(32.f), m.Width - Sf(12.f), Sf(30.f));
+}
+static std::wstring BuildSummary() {
+    std::wstring s = L"BG: ";
+    if (g_bgMode == 2 && !g_bgPaths.empty()) s += std::to_wstring(g_bgPaths.size()) + L" images, random";
+    else if (g_bgMode == 1) s += L"solid color";
+    else s += L"black";
+    s += L"   \u2022   Music: ";
+    if (g_musicPath.empty()) s += L"built-in";
+    else { const wchar_t* nm = wcsrchr(g_musicPath.c_str(), L'\\'); s += nm ? nm + 1 : g_musicPath.c_str(); }
+    return s;
+}
 
 static void DrawVBtn(Graphics& g, const RectF& r, const wchar_t* label, bool enabled, bool hover, bool pressed, bool playIcon) {
     Color fill;
@@ -778,35 +794,50 @@ static void DrawVBtn(Graphics& g, const RectF& r, const wchar_t* label, bool ena
     }
     g.DrawString(label, -1, &f, RectF(x + iconW + gap, r.Y, bb.Width + 4.f, r.Height), &sf, &tb);
 }
-static void DrawOptBtn(Graphics& g, const RectF& r, const std::wstring& label, bool active, bool hover, bool hasSwatch, Color swatch) {
-    GraphicsPath* p = RoundRectPath(r, r.Height / 2.f);
-    if (active) {
-        Color fill = hover ? Color(255, 244, 47, 66) : Color(255, 225, 29, 46);
-        SolidBrush ab(fill); g.FillPath(&ab, p);
-    } else {
-        SolidBrush dk(Color(255, hover ? 36 : 28, hover ? 36 : 28, hover ? 36 : 28)); g.FillPath(&dk, p);
-        Pen bo(Color(255, hover ? 225 : 64, hover ? 29 : 64, hover ? 46 : 64), 1.f); g.DrawPath(&bo, p);
-    }
-    delete p;
-    Font f(&g_famBold[0], Sf(9.5f), FontStyleRegular, UnitPixel);
+static void DrawDropBtn(Graphics& g, const RectF& r, const wchar_t* label, bool hover, bool open) {
+    GraphicsPath* p = RoundRectPath(r, Sf(9.f));
+    SolidBrush fill(Color(255, open ? 38 : (hover ? 34 : 28), open ? 38 : (hover ? 34 : 28), open ? 38 : (hover ? 34 : 28)));
+    g.FillPath(&fill, p);
+    Pen bo(Color(255, open || hover ? 225 : 64, 29, open || hover ? 46 : 64), 1.f);
+    g.DrawPath(&bo, p); delete p;
+    Font f(&g_famBold[0], Sf(12.f), FontStyleRegular, UnitPixel);
     StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
-    RectF bb; g.MeasureString(label.c_str(), -1, &f, PointF(0.f, 0.f), &sf, &bb);
-    REAL pad = hasSwatch ? Sf(16.f) : 0.f;
-    REAL x = r.X + (r.Width - (pad + bb.Width)) / 2.f;
-    if (hasSwatch) {
-        RectF sw(x, r.Y + (r.Height - Sf(10.f)) / 2.f, Sf(10.f), Sf(10.f));
-        GraphicsPath* sp = RoundRectPath(sw, Sf(3.f));
-        SolidBrush sb(swatch); g.FillPath(&sb, sp);
-        Pen wp(Color(255, 255, 255, 255), 1.f); g.DrawPath(&wp, sp);
-        delete sp;
+    SolidBrush white(Color(255, 255, 255, 255));
+    g.DrawString(label, -1, &f, RectF(r.X + Sf(14.f), r.Y, r.Width - Sf(40.f), r.Height), &sf, &white);
+    REAL cx2 = r.GetRight() - Sf(18.f), cy = r.Y + r.Height / 2.f;
+    PointF pts[3] = { PointF(cx2 - Sf(4.5f), cy - Sf(2.5f)), PointF(cx2 + Sf(4.5f), cy - Sf(2.5f)), PointF(cx2, cy + Sf(3.5f)) };
+    SolidBrush cb(Color(255, 225, 29, 46)); g.FillPolygon(&cb, pts, 3);
+}
+static void DrawMenu(Graphics& g, int menu) {
+    RectF m = MenuRect(menu);
+    GraphicsPath* p = RoundRectPath(m, Sf(10.f));
+    SolidBrush pb(Color(255, 30, 30, 30)); g.FillPath(&pb, p);
+    Pen bo(Color(255, 62, 62, 62), 1.f); g.DrawPath(&bo, p);
+    delete p;
+    int n = menu == 1 ? 3 : 2;
+    Font f(&g_famBold[0], Sf(11.f), FontStyleRegular, UnitPixel);
+    StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
+    for (int k = 0; k < n; k++) {
+        RectF ir = MenuItemRect(menu, k);
+        int id = 10 + (menu == 1 ? 0 : 3) + k;
+        std::wstring label;
+        if (id == 10) label = L"Add Images\u2026";
+        else if (id == 11) label = L"Solid Color\u2026";
+        else if (id == 12) label = L"Clear Background";
+        else if (id == 13) label = L"Choose Music File\u2026";
+        else label = g_musicPath.empty() ? L"\u2713 Built-in Music" : L"Built-in Music";
+        if (g_hover == id) {
+            GraphicsPath* ip = RoundRectPath(ir, Sf(8.f));
+            SolidBrush hb(Color(255, 225, 29, 46)); g.FillPath(&hb, ip); delete ip;
+        }
+        SolidBrush tb(Color(255, 255, 255, 255));
+        g.DrawString(label.c_str(), -1, &f, RectF(ir.X + Sf(12.f), ir.Y, ir.Width - Sf(16.f), ir.Height), &sf, &tb);
     }
-    SolidBrush tb(Color(255, 255, 255, 255));
-    g.DrawString(label.c_str(), -1, &f, RectF(x + pad, r.Y, bb.Width + 2.f, r.Height), &sf, &tb);
 }
 static void DrawTitleBtn(Graphics& g, const RectF& r, bool isClose, bool hover) {
     if (hover) {
         Color hc = isClose ? Color(255, 225, 29, 46) : Color(255, 42, 42, 42);
-        GraphicsPath* p = RoundRectPath(RectF(r.X + Sf(6.f), r.Y + Sf(6.f), r.Width - Sf(12.f), r.Height - Sf(12.f)), Sf(7.f));
+        GraphicsPath* p = RoundRectPath(RectF(r.X + Sf(3.f), r.Y + Sf(2.f), r.Width - Sf(6.f), r.Height - Sf(4.f)), Sf(7.f));
         SolidBrush hb(hc); g.FillPath(&hb, p); delete p;
     }
     Pen icon(Color(255, 235, 235, 235), Sf(1.5f));
@@ -829,46 +860,35 @@ static void PaintUI(HDC hdc) {
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     UiRects u = ComputeUI();
 
-    // flat surfaces
     SolidBrush bgB(Color(255, 16, 16, 16));
     g.FillRectangle(&bgB, 0, 0, w, h);
-    SolidBrush tbb(Color(255, 22, 22, 22));
-    g.FillRectangle(&tbb, u.bar.X, u.bar.Y, u.bar.Width, u.bar.Height);
-    SolidBrush sep(Color(255, 38, 38, 38));
-    g.FillRectangle(&sep, 0.f, Sf(UI_TITLE), (REAL)w, 1.f);
 
-    // title bar content
+    // left identity zone
     SolidBrush red(Color(255, 225, 29, 46));
-    g.FillEllipse(&red, Sf(14.f), Sf(13.f), Sf(10.f), Sf(10.f));
-    Font fT(&g_famBlack[0], Sf(13.f), FontStyleRegular, UnitPixel);
+    g.FillEllipse(&red, u.dot.X, u.dot.Y, u.dot.Width, u.dot.Height);
+    Font fT(&g_famBlack[0], Sf(15.f), FontStyleRegular, UnitPixel);
     SolidBrush white(Color(255, 255, 255, 255));
     StringFormat sfL; sfL.SetAlignment(StringAlignmentNear); sfL.SetLineAlignment(StringAlignmentCenter);
-    g.DrawString(L"SHORTS GENERATOR", -1, &fT, RectF(Sf(32.f), 0.f, Sf(220.f), Sf(UI_TITLE)), &sfL, &white);
-    Font fS(&g_famBold[0], Sf(9.f), FontStyleRegular, UnitPixel);
+    g.DrawString(L"SHORTS GENERATOR", -1, &fT, u.title, &sfL, &white);
+    Font fS(&g_famBold[0], Sf(9.5f), FontStyleRegular, UnitPixel);
     SolidBrush dim(Color(255, 155, 160, 166));
-    StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
-    g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264", -1, &fS, u.sub, &sfR, &dim);
+    g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264 \u2022 OFFLINE", -1, &fS, u.spec, &sfL, &dim);
     DrawTitleBtn(g, u.minb, false, g_hover == 7);
     DrawTitleBtn(g, u.closeb, true, g_hover == 8);
 
-    // input card - flat with red border
+    // input card
     SolidBrush card(Color(255, 22, 22, 22));
     GraphicsPath* cp = RoundRectPath(u.bord, Sf(9.f)); g.FillPath(&card, cp); delete cp;
     Pen border(Color(255, 225, 29, 46), 1.f);
     GraphicsPath* bp = RoundRectPath(u.bord, Sf(9.f)); g.DrawPath(&border, bp); delete bp;
 
-    // options + main buttons
-    wchar_t imgLabel[48];
-    if (g_bgMode == 2 && !g_bgPaths.empty()) swprintf(imgLabel, 48, L"Images \u00B7 %u", (unsigned)g_bgPaths.size());
-    else wcscpy_s(imgLabel, L"Images");
-    DrawOptBtn(g, u.imgs, imgLabel, g_bgMode == 2, g_hover == 3, false, Color());
-    DrawOptBtn(g, u.color, L"Color", g_bgMode == 1, g_hover == 4, true, g_bgSolid);
-    DrawOptBtn(g, u.music, g_musicPath.empty() ? L"Music" : L"Music \u2713", !g_musicPath.empty(), g_hover == 5, false, Color());
-    DrawOptBtn(g, u.reset, L"Reset", false, g_hover == 6, false, Color());
+    // controls
+    DrawDropBtn(g, u.bgn, L"Background", g_hover == 3, g_menuOpen == 1);
+    DrawDropBtn(g, u.mus, L"Music", g_hover == 4, g_menuOpen == 2);
     DrawVBtn(g, u.gen, L"Generate Videos", !g_busy.load(), g_hover == 1, g_pressBtn == 1, true);
     DrawVBtn(g, u.save, L"Save All (ZIP)", g_canSave && !g_busy.load(), g_hover == 2, g_pressBtn == 2, false);
 
-    // slim flat progress
+    // progress + rows
     GraphicsPath* tp = RoundRectPath(u.prog, u.prog.Height / 2.f);
     SolidBrush trk(Color(255, 31, 31, 31)); g.FillPath(&trk, tp); delete tp;
     float frac = g_total > 0 ? (float)g_done / (float)g_total : 0.f;
@@ -882,17 +902,22 @@ static void PaintUI(HDC hdc) {
     else { wcscpy_s(lt, L"Waiting for generation"); wcscpy_s(rt, L"0%"); }
     Font fR(&g_famBold[0], Sf(10.f), FontStyleRegular, UnitPixel);
     SolidBrush rowC(Color(255, 235, 235, 235));
+    StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
     g.DrawString(lt, -1, &fR, u.row, &sfL, &rowC);
     g.DrawString(rt, -1, &fR, u.row, &sfR, &rowC);
-
+    std::wstring summ = BuildSummary();
+    g.DrawString(summ.c_str(), -1, &fR, u.summ, &sfL, &dim);
     Font fSt(&g_famBold[0], Sf(10.f), FontStyleRegular, UnitPixel);
     SolidBrush stB(g_statusColor);
     StringFormat sfE; sfE.SetTrimming(StringTrimmingEllipsisCharacter); sfE.SetFormatFlags(StringFormatFlagsNoWrap);
     g.DrawString(g_statusText.c_str(), -1, &fSt, u.status, &sfE, &stB);
 
+    // dropdown on top
+    if (g_menuOpen) DrawMenu(g, g_menuOpen);
+
     // flat outer border
     Pen ob(Color(255, 46, 46, 46), 1.f);
-    GraphicsPath* wp = RoundRectPath(RectF(0.5f, 0.5f, (REAL)w - 1.f, (REAL)h - 1.f), Sf(14.f));
+    GraphicsPath* wp = RoundRectPath(RectF(0.5f, 0.5f, (REAL)w - 1.f, (REAL)h - 1.f), Sf(20.f));
     g.DrawPath(&ob, wp); delete wp;
 
     Graphics scr(hdc); scr.DrawImage(&buf, 0, 0);
@@ -942,6 +967,11 @@ static void OnPickColor() {
     g_bgMode = 1;
     SetStatus(L"Background: solid color - applied to every video.", Color(255, 255, 255, 255));
 }
+static void OnClearBackground() {
+    if (g_busy.load()) return;
+    g_bgPaths.clear(); g_bgPick.clear(); g_bgMode = 0;
+    SetStatus(L"Background cleared - videos use pure black.", Color(255, 255, 255, 255));
+}
 static void OnPickMusic() {
     if (g_busy.load()) return;
     wchar_t file[MAX_PATH] = {0};
@@ -957,11 +987,10 @@ static void OnPickMusic() {
     wchar_t s[256]; swprintf(s, 256, L"Music: %.60s - used for all videos.", nm);
     SetStatus(s, Color(255, 255, 255, 255));
 }
-static void OnResetOptions() {
+static void OnBuiltInMusic() {
     if (g_busy.load()) return;
-    g_bgPaths.clear(); g_bgPick.clear(); g_bgMode = 0;
     g_musicPath.clear(); g_customAudio = false; g_customPcm.clear();
-    SetStatus(L"Options reset - black background, built-in music.", Color(255, 255, 255, 255));
+    SetStatus(L"Music: built-in track restored.", Color(255, 255, 255, 255));
 }
 static void OnGenerate() {
     if (g_busy.load()) return;
@@ -1008,13 +1037,18 @@ static int HitBtn(const POINT& pt) {
     };
     if (inR(u.closeb)) return 8;
     if (inR(u.minb)) return 7;
+    if (g_menuOpen) {
+        int n = g_menuOpen == 1 ? 3 : 2;
+        for (int k = 0; k < n; k++)
+            if (inR(MenuItemRect(g_menuOpen, k))) return 10 + (g_menuOpen == 1 ? 0 : 3) + k;
+        if (g_menuOpen == 1 && inR(u.bgn)) return 3;
+        if (g_menuOpen == 2 && inR(u.mus)) return 4;
+        return -1;
+    }
+    if (inR(u.bgn)) return 3;
+    if (inR(u.mus)) return 4;
     if (inR(u.gen))  return g_busy.load() ? 0 : 1;
     if (inR(u.save)) return (g_canSave && !g_busy.load()) ? 2 : 0;
-    if (g_busy.load()) return 0;
-    if (inR(u.imgs))  return 3;
-    if (inR(u.color)) return 4;
-    if (inR(u.music)) return 5;
-    if (inR(u.reset)) return 6;
     return 0;
 }
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1051,7 +1085,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     case WM_MOUSEMOVE: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        int hb = HitBtn(pt);
+        int hb = HitBtn(pt); if (hb < 0) hb = 0;
         if (g_pressBtn == 0 && hb != g_hover) { g_hover = hb; InvalidateRect(hwnd, nullptr, FALSE); }
         SetCursor(LoadCursorW(nullptr, hb ? IDC_HAND : IDC_ARROW));
         if (!g_tracking) { TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 }; TrackMouseEvent(&tme); g_tracking = true; }
@@ -1064,9 +1098,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int hb = HitBtn(pt);
+        if (hb == -1) { g_menuOpen = 0; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
         if (hb) { g_pressBtn = hb; g_hover = hb; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
-        UiRects u = ComputeUI();
-        if (pt.y <= (LONG)u.bar.GetBottom()) {
+        if (g_menuOpen == 0) {
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
         }
@@ -1078,15 +1112,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int hb = HitBtn(pt);
             int fire = g_pressBtn; g_pressBtn = 0; ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
-            if (hb == fire) {
+            if (hb == fire || fire == 3 || fire == 4) {
                 if (fire == 1) OnGenerate();
                 else if (fire == 2) OnSave();
-                else if (fire == 3) OnPickImages();
-                else if (fire == 4) OnPickColor();
-                else if (fire == 5) OnPickMusic();
-                else if (fire == 6) OnResetOptions();
+                else if (fire == 3) g_menuOpen = (g_menuOpen == 1) ? 0 : 1;
+                else if (fire == 4) g_menuOpen = (g_menuOpen == 2) ? 0 : 2;
                 else if (fire == 7) ShowWindow(hwnd, SW_MINIMIZE);
                 else if (fire == 8) SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                else if (fire >= 10) {
+                    g_menuOpen = 0;
+                    if (fire == 10) OnPickImages();
+                    else if (fire == 11) OnPickColor();
+                    else if (fire == 12) OnClearBackground();
+                    else if (fire == 13) OnPickMusic();
+                    else if (fire == 14) OnBuiltInMusic();
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
@@ -1157,7 +1198,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
         ww, wh, nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) return 1;
-    HRGN wr = CreateRoundRectRgn(0, 0, ww, wh, S(14), S(14));
+    HRGN wr = CreateRoundRectRgn(0, 0, ww, wh, S(20), S(20));
     SetWindowRgn(g_hwnd, wr, TRUE);
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd); SetFocus(g_edit);
     MSG msg;
