@@ -4,6 +4,7 @@ IDI_APPICON    ICON   "app.ico"
 IDR_FONT_BLACK RCDATA "Poppins-Black.ttf"
 IDR_FONT_BOLD  RCDATA "Poppins-Bold.ttf"
 IDR_BG_AAC     RCDATA "bg.aac"
+IDR_BG_PCM     RCDATA "bg.pcm"
 1 24 "app.manifest"
 1 VERSIONINFO
 FILEVERSION 1,0,0,0

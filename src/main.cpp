@@ -76,6 +76,7 @@ static std::vector<size_t> g_bgPick;            // random image index per video
 static std::wstring g_musicPath;                // custom music (empty = built-in)
 static bool g_customAudio = false;
 static std::vector<BYTE> g_customPcm;           // exact 5s PCM (looped + fades)
+static std::vector<BYTE> g_bgPcm;                  // embedded fallback PCM for built-in music
 
 static int   S(int v)   { return MulDiv(v, g_dpi, 96); }
 static float Sf(float v){ return v * g_dpi / 96.0f; }
@@ -143,12 +144,15 @@ static bool ParseAdts(const BYTE* p, size_t n) {
 }
 static bool InitAssetsAndFonts() {
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-    g_baseDir = std::wstring(tmp) + L"ShortsGenerator";
+    g_baseDir = std::wstring(tmp) + L"ShortsGenerator_" + std::to_wstring((unsigned long)GetCurrentProcessId());
     CreateDirectoryW(g_baseDir.c_str(), nullptr);
     g_fontBlack = g_baseDir + L"\\Poppins-Black.ttf";
     g_fontBold  = g_baseDir + L"\\Poppins-Bold.ttf";
     if (!ExtractRes(IDR_FONT_BLACK, g_fontBlack) || !ExtractRes(IDR_FONT_BOLD, g_fontBold)) return false;
-    if (!LoadResBytes(IDR_BG_AAC, g_aac) || !ParseAdts(g_aac.data(), g_aac.size())) return false;
+    bool haveAac = LoadResBytes(IDR_BG_AAC, g_aac) && ParseAdts(g_aac.data(), g_aac.size());
+    bool havePcm = LoadResBytes(IDR_BG_PCM, g_bgPcm) && g_bgPcm.size() >= (size_t)A_RATE * A_CH * 2 * DUR_S;
+    if (havePcm && g_bgPcm.size() > (size_t)A_RATE * A_CH * 2 * DUR_S) g_bgPcm.resize((size_t)A_RATE * A_CH * 2 * DUR_S);
+    if (!haveAac && !havePcm) return false;
     g_pfcBlack = new PrivateFontCollection(); g_pfcBlack->AddFontFile(g_fontBlack.c_str());
     g_pfcBold  = new PrivateFontCollection(); g_pfcBold->AddFontFile(g_fontBold.c_str());
     if (g_pfcBlack->GetLastStatus() != Ok || g_pfcBold->GetLastStatus() != Ok) return false;
@@ -424,7 +428,8 @@ static HRESULT WriteBufSample(IMFSinkWriter* w, DWORD stream, const BYTE* data, 
     s->AddBuffer(b.Get()); s->SetSampleTime(t); s->SetSampleDuration(d);
     return w->WriteSample(stream, s.Get());
 }
-static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12) {
+static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& nv12,
+                             bool passThrough, const std::vector<BYTE>* pcmSrc) {
     ComPtr<IMFAttributes> at; MFCreateAttributes(&at, 2);
     at->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
     at->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
@@ -449,10 +454,25 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
     vi->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     hr = w->SetInputMediaType(vs, vi.Get(), nullptr); if (FAILED(hr)) return hr;
 
-    bool custom = g_customAudio && !g_customPcm.empty();
     DWORD as = 0;
-    if (custom) {
-        // runtime AAC encode from PCM (Windows 8+; built-in path below covers Windows 7)
+    if (passThrough) {
+        // zero-cost: pre-encoded AAC frames muxed directly; may be unsupported on some Windows versions
+        static const UINT8 asc[2] = { 0x12, 0x10 };
+        ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
+        ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
+        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
+        ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+        ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+        hr = ao->SetBlob(MF_MT_USER_DATA, asc, 2); if (FAILED(hr)) return hr;
+        hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
+        hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
+    } else {
+        // standard path: PCM to AAC encoder MFT, Windows 8 and newer
         ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
         ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
@@ -473,22 +493,6 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
         ai->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, A_CH * 2);
         ai->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, A_RATE * A_CH * 2);
         hr = w->SetInputMediaType(as, ai.Get(), nullptr); if (FAILED(hr)) return hr;
-    } else {
-        // built-in music: pre-encoded AAC frames muxed directly (works on Windows 7+)
-        static const UINT8 asc[2] = { 0x12, 0x10 };
-        ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
-        ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-        ao->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, A_RATE);
-        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, A_CH);
-        ao->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
-        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
-        ao->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
-        ao->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
-        hr = ao->SetBlob(MF_MT_USER_DATA, asc, 2); if (FAILED(hr)) return hr;
-        hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
-        hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
     }
 
     hr = w->BeginWriting(); if (FAILED(hr)) return hr;
@@ -498,19 +502,7 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
         hr = WriteBufSample(w.Get(), vs, nv12.data(), (DWORD)nv12.size(), i * fd, fd);
         if (FAILED(hr)) return hr;
     }
-    if (custom) {
-        const DWORD chunk = A_RATE * A_CH * 2 / 10;
-        const LONGLONG bps = A_RATE * A_CH * 2;
-        size_t apos = 0;
-        while (apos < g_customPcm.size()) {
-            if (g_cancel.load()) return E_ABORT;
-            DWORD n = (DWORD)min((size_t)chunk, g_customPcm.size() - apos);
-            hr = WriteBufSample(w.Get(), as, g_customPcm.data() + apos, n,
-                (LONGLONG)apos * 10000000LL / bps, (LONGLONG)n * 10000000LL / bps);
-            if (FAILED(hr)) return hr;
-            apos += n;
-        }
-    } else {
+    if (passThrough) {
         const LONGLONG adur = (LONGLONG)1024 * 10000000LL / A_RATE;
         LONGLONG atime = 0;
         for (size_t k = 0; k < g_frames.size(); k++) {
@@ -519,8 +511,37 @@ static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12)
             if (FAILED(hr)) return hr;
             atime += adur;
         }
+    } else {
+        const BYTE* pd = pcmSrc->data(); size_t plen = pcmSrc->size();
+        const DWORD chunk = A_RATE * A_CH * 2 / 10;
+        const LONGLONG bps = A_RATE * A_CH * 2;
+        size_t apos = 0;
+        while (apos < plen) {
+            if (g_cancel.load()) return E_ABORT;
+            DWORD n = (DWORD)min((size_t)chunk, plen - apos);
+            hr = WriteBufSample(w.Get(), as, pd + apos, n,
+                (LONGLONG)apos * 10000000LL / bps, (LONGLONG)n * 10000000LL / bps);
+            if (FAILED(hr)) return hr;
+            apos += n;
+        }
     }
     return w->Finalize();
+}
+static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12) {
+    // custom music: PCM to AAC at runtime
+    if (g_customAudio && !g_customPcm.empty())
+        return EncodeMp4Core(out, nv12, false, &g_customPcm);
+    // built-in music, step one: try AAC passthrough
+    if (!g_frames.empty()) {
+        HRESULT hr = EncodeMp4Core(out, nv12, true, nullptr);
+        if (SUCCEEDED(hr)) return hr;
+        DeleteFileW(out.c_str());
+        // step two: automatic fallback - runtime AAC from embedded PCM
+        if (!g_bgPcm.empty()) return EncodeMp4Core(out, nv12, false, &g_bgPcm);
+        return hr;
+    }
+    if (!g_bgPcm.empty()) return EncodeMp4Core(out, nv12, false, &g_bgPcm);
+    return E_UNEXPECTED;
 }
 
 // ---------------- Native ZIP writer ----------------
@@ -633,7 +654,7 @@ static void WorkerMain() {
     } else {
         g_customAudio = false;
     }
-    if (!g_customAudio && g_frames.empty()) {
+    if (!g_customAudio && g_frames.empty() && g_bgPcm.empty()) {
         PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0);
         MFShutdown(); CoUninitialize(); return;
     }
@@ -1085,6 +1106,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
         ww, wh, nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) return 1;
+    {
+        RECT fr; GetWindowRect(g_hwnd, &fr);
+        int fw = fr.right - fr.left, fh = fr.bottom - fr.top;
+        HRGN wr = CreateRoundRectRgn(0, 0, fw + 1, fh + 1, S(16), S(16));
+        SetWindowRgn(g_hwnd, wr, TRUE);
+    }
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd); SetFocus(g_edit);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

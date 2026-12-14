@@ -3,6 +3,7 @@
 #define IDR_FONT_BLACK   201
 #define IDR_FONT_BOLD    202
 #define IDR_BG_AAC       203
+#define IDR_BG_PCM       204
 #define IDC_EDIT         1001
 #define IDC_BTN_GEN      1002
 #define IDC_BTN_SAVE     1003
