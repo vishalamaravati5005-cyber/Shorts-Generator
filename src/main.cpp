@@ -777,6 +777,12 @@ static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
     p->CloseFigure(); return p;
 }
 static void SetStatus(const std::wstring& t, Color c) { g_statusText = t; g_statusColor = c; InvalidateRect(g_hwnd, nullptr, FALSE); }
+static void SetMenu(int m) {
+    if (g_menuOpen == m) return;
+    g_menuOpen = m;
+    if (g_edit) ShowWindow(g_edit, m ? SW_HIDE : SW_SHOW);   // child EDIT would otherwise paint over the menu
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
 static RectF MenuRect(int menu) {
     if (menu == 1) return RectF(Sf(10.f), Sf(30.f), Sf(176.f), Sf(10.f + 3.f * 26.f));
     if (menu == 2) return RectF(Sf(10.f), Sf(30.f), Sf(176.f), Sf(10.f + 2.f * 26.f));
@@ -1125,7 +1131,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int hb = HitBtn(pt);
-        if (hb == -1) { g_menuOpen = 0; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (hb == -1) { SetMenu(0); return 0; }
+        if (hb == 3) { SetMenu(g_menuOpen == 1 ? 0 : 1); return 0; }
+        if (hb == 4) { SetMenu(g_menuOpen == 2 ? 0 : 2); return 0; }
+        if (hb >= 10) {
+            SetMenu(0);
+            if (hb == 10) OnPickImages();
+            else if (hb == 11) OnPickColor();
+            else if (hb == 12) OnClearBackground();
+            else if (hb == 13) OnPickMusic();
+            else if (hb == 14) OnBuiltInMusic();
+            return 0;
+        }
         if (hb) { g_pressBtn = hb; g_hover = hb; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
         if (g_menuOpen == 0) {
             ReleaseCapture();
@@ -1139,22 +1156,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int hb = HitBtn(pt);
             int fire = g_pressBtn; g_pressBtn = 0; ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
-            if (hb == fire || fire == 3 || fire == 4) {
+            if (hb == fire) {
                 if (fire == 1) OnGenerate();
                 else if (fire == 2) OnSave();
-                else if (fire == 3) g_menuOpen = (g_menuOpen == 1) ? 0 : 1;
-                else if (fire == 4) g_menuOpen = (g_menuOpen == 2) ? 0 : 2;
                 else if (fire == 7) ShowWindow(hwnd, SW_MINIMIZE);
                 else if (fire == 8) SendMessageW(hwnd, WM_CLOSE, 0, 0);
-                else if (fire >= 10) {
-                    g_menuOpen = 0;
-                    if (fire == 10) OnPickImages();
-                    else if (fire == 11) OnPickColor();
-                    else if (fire == 12) OnClearBackground();
-                    else if (fire == 13) OnPickMusic();
-                    else if (fire == 14) OnBuiltInMusic();
-                }
-                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
