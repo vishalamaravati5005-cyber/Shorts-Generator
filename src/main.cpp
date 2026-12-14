@@ -71,7 +71,7 @@ static std::vector<std::pair<DWORD,DWORD>> g_frames;      // (offset,len) of raw
 static int g_bgMode = 0;                        // 0 = black, 1 = solid color, 2 = images (random per video)
 static Color g_bgSolid(255, 0, 0, 0);
 static const int BG_STRIDE = 3240;              // 1080 * 3 (24bpp, 4-byte aligned)
-static std::vector<std::vector<BYTE>> g_bgRaw;  // cover-fit 1080x1920 frames
+static std::vector<std::wstring> g_bgPaths;           // background image files, loaded on demand
 static std::vector<size_t> g_bgPick;            // random image index per video
 static std::wstring g_musicPath;                // custom music (empty = built-in)
 static bool g_customAudio = false;
@@ -317,7 +317,7 @@ static void DrawBlock(Graphics& g, const RectF& box, const std::vector<TLine>& l
     }
     g.ResetClip();
 }
-static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp, int vidIdx) {
+static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp, const std::wstring* bgPath) {
     Graphics g(&bmp);
     g.SetPageUnit(UnitPixel);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -325,16 +325,22 @@ static void RenderPrayerFrame(const std::wstring& line, Bitmap& bmp, int vidIdx)
     g.SetCompositingQuality(CompositingQualityHighQuality);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
-    // ---- background: images (random per video) / solid color / black ----
-    if (g_bgMode == 2 && !g_bgRaw.empty() && vidIdx >= 0) {
-        size_t bi = g_bgPick.empty() ? 0 : g_bgPick[(size_t)vidIdx % g_bgPick.size()];
-        bi %= g_bgRaw.size();
-        Bitmap bgw(VID_W, VID_H, BG_STRIDE, PixelFormat24bppRGB, (BYTE*)g_bgRaw[bi].data());
-        g.DrawImage(&bgw, 0, 0, VID_W, VID_H);
-    } else if (g_bgMode == 1) {
-        g.Clear(g_bgSolid);
-    } else {
-        g.Clear(Color(255, 0, 0, 0));
+    bool bgDone = false;
+    if (bgPath && !bgPath->empty()) {
+        Bitmap im(bgPath->c_str());
+        if (im.GetLastStatus() == Ok && im.GetWidth() > 0 && im.GetHeight() > 0) {
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            REAL iw = (REAL)im.GetWidth(), ih = (REAL)im.GetHeight();
+            REAL sc = max((REAL)VID_W / iw, (REAL)VID_H / ih);
+            REAL dw = iw * sc, dh = ih * sc;
+            g.DrawImage(&im, RectF(((REAL)VID_W - dw) / 2.f, ((REAL)VID_H - dh) / 2.f, dw, dh),
+                        0.f, 0.f, iw, ih, UnitPixel, nullptr);
+            bgDone = true;
+        }
+    }
+    if (!bgDone) {
+        if (g_bgMode == 1) g.Clear(g_bgSolid);
+        else g.Clear(Color(255, 0, 0, 0));
     }
 
     StringFormat* fmt = TightFmt();
@@ -610,17 +616,29 @@ static bool SaveAllZip(const std::wstring& outZip) {
     fwrite(eo.data(), 1, eo.size(), f); fclose(f); return true;
 }
 
-// ---------------- Worker: parallel CPU encoder pool (extreme bulk speed) ----------------
+// ---------------- Worker: parallel CPU pool with OOM-safe sequential retry ----------------
 struct EncResult { std::wstring path; HRESULT hr = E_FAIL; };
 static std::vector<EncResult> g_results;
 static std::atomic<size_t> g_next(0);
 static std::atomic<int> g_prog(0);
-static std::atomic<int> g_fails(0);
 
 static unsigned PoolSize() {
     unsigned K = std::thread::hardware_concurrency();
-    if (K < 2) K = 2; if (K > 16) K = 16;
+    if (K < 2) K = 2; if (K > 8) K = 8;   // capped for 32-bit address space safety
     return K;
+}
+static void EncodeOne(size_t i) {
+    Bitmap bmp(VID_W, VID_H, PixelFormat24bppRGB);
+    const std::wstring* bgp = nullptr;
+    if (g_bgMode == 2 && !g_bgPaths.empty() && !g_bgPick.empty())
+        bgp = &g_bgPaths[g_bgPick[i % g_bgPick.size()] % g_bgPaths.size()];
+    RenderPrayerFrame(g_lines[i], bmp, bgp);
+    std::vector<BYTE> nv12; BitmapToNV12(bmp, nv12);
+    wchar_t nm[64]; swprintf(nm, 64, L"\\prayer_%03u.mp4", (unsigned)(i + 1));
+    std::wstring path = g_runDir + nm;
+    HRESULT hr = EncodeMp4(path, nv12);
+    if (FAILED(hr)) { DeleteFileW(path.c_str()); g_results[i].hr = hr; g_results[i].path.clear(); }
+    else { g_results[i].hr = S_OK; g_results[i].path = path; }
 }
 static void EncodeTask() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -628,55 +646,59 @@ static void EncodeTask() {
     for (;;) {
         size_t i = g_next.fetch_add(1);
         if (i >= g_lines.size() || g_cancel.load()) break;
-        Bitmap bmp(VID_W, VID_H, PixelFormat24bppRGB);
-        RenderPrayerFrame(g_lines[i], bmp, (int)i);
-        std::vector<BYTE> nv12; BitmapToNV12(bmp, nv12);
-        wchar_t nm[64]; swprintf(nm, 64, L"\\prayer_%03u.mp4", (unsigned)(i + 1));
-        std::wstring path = g_runDir + nm;
-        HRESULT hr = EncodeMp4(path, nv12);
-        if (FAILED(hr)) { DeleteFileW(path.c_str()); g_results[i].hr = hr; g_results[i].path.clear(); g_fails++; }
-        else { g_results[i].hr = S_OK; g_results[i].path = path; }
-        int d = ++g_prog;
-        PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)d, (LPARAM)g_total);
+        EncodeOne(i);
+        if (SUCCEEDED(g_results[i].hr)) {
+            int d = ++g_prog;
+            PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)d, (LPARAM)g_total);
+        }
     }
     if (gt) GdiplusShutdown(gt);
     CoUninitialize();
 }
 static void WorkerMain() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    GdiplusStartupInput gsi; ULONG_PTR gt = 0; GdiplusStartup(&gt, &gsi, nullptr);
     HRESULT mhr = MFStartup(MF_VERSION);
-    if (FAILED(mhr)) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)mhr, (LPARAM)0); CoUninitialize(); return; }
+    if (FAILED(mhr)) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)mhr, (LPARAM)0); if (gt) GdiplusShutdown(gt); CoUninitialize(); return; }
     if (!g_musicPath.empty()) {
         if (!BuildCustomAudio()) {
             PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)MF_E_UNSUPPORTED_FORMAT, (LPARAM)0);
-            MFShutdown(); CoUninitialize(); return;
+            MFShutdown(); if (gt) GdiplusShutdown(gt); CoUninitialize(); return;
         }
     } else {
         g_customAudio = false;
     }
     if (!g_customAudio && g_frames.empty() && g_bgPcm.empty()) {
         PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0);
-        MFShutdown(); CoUninitialize(); return;
+        MFShutdown(); if (gt) GdiplusShutdown(gt); CoUninitialize(); return;
     }
     g_results.assign(g_lines.size(), EncResult());
-    g_next = 0; g_prog = 0; g_fails = 0;
+    g_next = 0; g_prog = 0;
     unsigned K = PoolSize();
     if ((int)K > g_total) K = (unsigned)g_total;
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < K; t++) pool.emplace_back(EncodeTask);
     for (auto& th : pool) th.join();
-    g_videos.clear();
-    for (size_t i = 0; i < g_results.size(); i++)
-        if (SUCCEEDED(g_results[i].hr)) g_videos.push_back(g_results[i].path);
-    if (g_fails.load() > 0) {
-        HRESULT fh = E_FAIL; int fi = 0;
-        for (size_t i = 0; i < g_results.size(); i++)
-            if (FAILED(g_results[i].hr)) { fh = g_results[i].hr; fi = (int)i + 1; break; }
-        PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)fh, (LPARAM)fi);
-    } else {
-        PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)g_videos.size(), 0);
+    // recovery pass: retry any failed videos sequentially once memory is released
+    for (size_t i = 0; i < g_results.size() && !g_cancel.load(); i++) {
+        if (SUCCEEDED(g_results[i].hr)) continue;
+        g_results[i].hr = E_FAIL;
+        EncodeOne(i);
+        if (SUCCEEDED(g_results[i].hr)) {
+            int d = ++g_prog;
+            PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)d, (LPARAM)g_total);
+        }
     }
+    g_videos.clear();
+    int fails = 0; HRESULT fh = E_FAIL; int fi = 0;
+    for (size_t i = 0; i < g_results.size(); i++) {
+        if (SUCCEEDED(g_results[i].hr)) g_videos.push_back(g_results[i].path);
+        else { fails++; if (fh == E_FAIL) { fh = g_results[i].hr; fi = (int)i + 1; } }
+    }
+    if (fails > 0) PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)fh, (LPARAM)fi);
+    else PostMessageW(g_hwnd, WM_APP_DONE, (WPARAM)g_videos.size(), 0);
     MFShutdown();
+    if (gt) GdiplusShutdown(gt);
     CoUninitialize();
 }
 
@@ -837,7 +859,7 @@ static void PaintUI(HDC hdc) {
 
     // options + main buttons
     wchar_t imgLabel[48];
-    if (g_bgMode == 2 && !g_bgRaw.empty()) swprintf(imgLabel, 48, L"Images \u00B7 %u", (unsigned)g_bgRaw.size());
+    if (g_bgMode == 2 && !g_bgPaths.empty()) swprintf(imgLabel, 48, L"Images \u00B7 %u", (unsigned)g_bgPaths.size());
     else wcscpy_s(imgLabel, L"Images");
     DrawOptBtn(g, u.imgs, imgLabel, g_bgMode == 2, g_hover == 3, false, Color());
     DrawOptBtn(g, u.color, L"Color", g_bgMode == 1, g_hover == 4, true, g_bgSolid);
@@ -899,26 +921,12 @@ static void OnPickImages() {
     for (size_t k = 0; k < picks.size(); k++) {
         Bitmap tmp(picks[k].c_str());
         if (tmp.GetLastStatus() != Ok || tmp.GetWidth() < 8 || tmp.GetHeight() < 8) continue;
-        Bitmap cv(VID_W, VID_H, PixelFormat24bppRGB);
-        Graphics cg(&cv);
-        cg.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-        cg.SetPixelOffsetMode(PixelOffsetModeHalf);
-        REAL iw = (REAL)tmp.GetWidth(), ih = (REAL)tmp.GetHeight();
-        REAL sc = max((REAL)VID_W / iw, (REAL)VID_H / ih);
-        REAL dw = iw * sc, dh = ih * sc;
-        cg.DrawImage(&tmp, RectF(((REAL)VID_W - dw) / 2.f, ((REAL)VID_H - dh) / 2.f, dw, dh), 0.f, 0.f, iw, ih, UnitPixel, nullptr);
-        Rect rr(0, 0, VID_W, VID_H); BitmapData bd;
-        if (cv.LockBits(&rr, ImageLockModeRead, PixelFormat24bppRGB, &bd) != Ok) continue;
-        std::vector<BYTE> raw((size_t)VID_H * (size_t)BG_STRIDE);
-        const BYTE* src = (const BYTE*)bd.Scan0;
-        for (int y = 0; y < VID_H; y++) memcpy(raw.data() + (size_t)y * BG_STRIDE, src + (size_t)y * bd.Stride, (size_t)VID_W * 3);
-        cv.UnlockBits(&bd);
-        g_bgRaw.push_back(std::move(raw));
+        g_bgPaths.push_back(picks[k]);
         loaded++;
     }
     if (loaded > 0) {
         g_bgMode = 2;
-        wchar_t s[160]; swprintf(s, 160, L"Background: %u image or images - each video randomly picks one.", (unsigned)g_bgRaw.size());
+        wchar_t s[160]; swprintf(s, 160, L"Background: %u image or images - each video randomly picks one.", (unsigned)g_bgPaths.size());
         SetStatus(s, Color(255, 255, 255, 255));
     } else SetStatus(L"No valid images could be loaded.", Color(255, 255, 82, 82));
 }
@@ -952,7 +960,7 @@ static void OnPickMusic() {
 }
 static void OnResetOptions() {
     if (g_busy.load()) return;
-    g_bgRaw.clear(); g_bgPick.clear(); g_bgMode = 0;
+    g_bgPaths.clear(); g_bgPick.clear(); g_bgMode = 0;
     g_musicPath.clear(); g_customAudio = false; g_customPcm.clear();
     SetStatus(L"Options reset - black background, built-in music.", Color(255, 255, 255, 255));
 }
@@ -969,10 +977,10 @@ static void OnGenerate() {
     CreateDirectoryW(g_runDir.c_str(), nullptr);
     g_total = (int)lines.size(); g_done = 0; g_cancel = false; g_busy = true; g_canSave = false;
     g_bgPick.clear();
-    if (g_bgMode == 2 && !g_bgRaw.empty()) {
+    if (g_bgMode == 2 && !g_bgPaths.empty()) {
         srand((unsigned)(GetTickCount64() & 0xFFFFFFFFu));
         g_bgPick.resize(lines.size());
-        for (size_t i = 0; i < lines.size(); i++) g_bgPick[i] = (size_t)rand() % g_bgRaw.size();
+        for (size_t i = 0; i < lines.size(); i++) g_bgPick[i] = (size_t)rand() % g_bgPaths.size();
     }
     wchar_t s[160]; swprintf(s, 160, L"Generating %d videos with %u parallel encoders...", g_total, PoolSize());
     SetStatus(s, Color(255, 255, 255, 255));
