@@ -64,8 +64,6 @@ static std::vector<std::wstring> g_lines, g_videos;
 static std::thread g_worker;
 static std::atomic<bool> g_busy(false), g_cancel(false);
 static int g_total = 0, g_done = 0;
-static std::vector<BYTE> g_aac;                            // embedded ADTS stream
-static std::vector<std::pair<DWORD,DWORD>> g_frames;      // (offset,len) of raw AAC frames
 
 // ---------------- Optional backgrounds & custom music ----------------
 static int g_bgMode = 0;                        // 0 = black, 1 = solid color, 2 = images (random per video)
@@ -75,8 +73,14 @@ static std::vector<std::wstring> g_bgPaths;           // background image files,
 static std::vector<size_t> g_bgPick;            // random image index per video
 static std::wstring g_musicPath;                // custom music (empty = built-in)
 static bool g_customAudio = false;
-static std::vector<BYTE> g_customPcm;           // exact 5s PCM (looped + fades)
-static std::vector<BYTE> g_bgPcm;                  // embedded fallback PCM for built-in music
+static std::vector<std::vector<BYTE>> g_varAac;                    // embedded music segments ADTS
+static std::vector<std::vector<std::pair<DWORD,DWORD>>> g_varFrames;
+static std::vector<size_t> g_varValid;
+static int g_varCount = 0;
+static std::vector<size_t> g_varPick;                     // per-video segment choice
+static std::vector<BYTE> g_bgMp3;                          // full embedded track
+static std::vector<BYTE> g_bgPcmFull;                      // decoded full track PCM, fallback
+static std::vector<BYTE> g_musicPcmFull;                   // decoded custom music PCM
 
 static int   S(int v)   { return MulDiv(v, g_dpi, 96); }
 static float Sf(float v){ return v * g_dpi / 96.0f; }
@@ -129,18 +133,19 @@ static void DeleteTree(const std::wstring& dir) {
     } while (FindNextFileW(h, &fd));
     FindClose(h); RemoveDirectoryW(dir.c_str());
 }
-static bool ParseAdts(const BYTE* p, size_t n) {
-    g_frames.clear();
+static bool ParseAdts(const std::vector<BYTE>& data, std::vector<std::pair<DWORD,DWORD>>& frames) {
+    frames.clear();
+    const BYTE* p = data.data(); size_t n = data.size();
     size_t off = 0;
     while (off + 7 <= n) {
         if (p[off] != 0xFF || (p[off+1] & 0xF6) != 0xF0) return false;
         int hlen = (p[off+1] & 1) ? 7 : 9;
         DWORD flen = ((DWORD)(p[off+3] & 0x03) << 11) | ((DWORD)p[off+4] << 3) | ((DWORD)p[off+5] >> 5);
         if (flen <= (DWORD)hlen || off + flen > n) return false;
-        g_frames.push_back(std::make_pair((DWORD)(off + hlen), flen - hlen));
+        frames.push_back(std::make_pair((DWORD)(off + hlen), flen - hlen));
         off += flen;
     }
-    return !g_frames.empty();
+    return !frames.empty();
 }
 static bool InitAssetsAndFonts() {
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
@@ -149,10 +154,16 @@ static bool InitAssetsAndFonts() {
     g_fontBlack = g_baseDir + L"\\Poppins-Black.ttf";
     g_fontBold  = g_baseDir + L"\\Poppins-Bold.ttf";
     if (!ExtractRes(IDR_FONT_BLACK, g_fontBlack) || !ExtractRes(IDR_FONT_BOLD, g_fontBold)) return false;
-    bool haveAac = LoadResBytes(IDR_BG_AAC, g_aac) && ParseAdts(g_aac.data(), g_aac.size());
-    bool havePcm = LoadResBytes(IDR_BG_PCM, g_bgPcm) && g_bgPcm.size() >= (size_t)A_RATE * A_CH * 2 * DUR_S;
-    if (havePcm && g_bgPcm.size() > (size_t)A_RATE * A_CH * 2 * DUR_S) g_bgPcm.resize((size_t)A_RATE * A_CH * 2 * DUR_S);
-    if (!haveAac && !havePcm) return false;
+    g_varAac.assign(16, std::vector<BYTE>());
+    g_varFrames.assign(16, std::vector<std::pair<DWORD,DWORD>>());
+    g_varValid.clear(); g_varCount = 0;
+    for (int v = 0; v < 16; v++) {
+        if (LoadResBytes(IDR_BG_VAR0 + v, g_varAac[v]) && ParseAdts(g_varAac[v], g_varFrames[v])) {
+            g_varValid.push_back((size_t)v); g_varCount++;
+        }
+    }
+    LoadResBytes(IDR_BG_MP3, g_bgMp3);
+    if (g_varCount == 0 && g_bgMp3.empty()) return false;
     g_pfcBlack = new PrivateFontCollection(); g_pfcBlack->AddFontFile(g_fontBlack.c_str());
     g_pfcBold  = new PrivateFontCollection(); g_pfcBold->AddFontFile(g_fontBold.c_str());
     if (g_pfcBlack->GetLastStatus() != Ok || g_pfcBold->GetLastStatus() != Ok) return false;
@@ -382,8 +393,10 @@ static void BitmapToNV12(Bitmap& bmp, std::vector<BYTE>& out) {
     bmp.UnlockBits(&bd);
 }
 
-// ---------------- Audio: decode custom music -> exact 5s PCM (loop + fades) ----------------
+// ---------------- Audio: decode to PCM, random 5s slice per video ----------------
 static HRESULT DecodeToPcm(const std::wstring& path, std::vector<BYTE>& pcm) {
+    const size_t MAX_PCM = (size_t)A_RATE * A_CH * 2 * 300;   // cap at 5 minutes for memory
+    pcm.clear();
     ComPtr<IMFSourceReader> rd;
     HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &rd); if (FAILED(hr)) return hr;
     rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
@@ -407,25 +420,31 @@ static HRESULT DecodeToPcm(const std::wstring& path, std::vector<BYTE>& pcm) {
         ComPtr<IMFMediaBuffer> buf; s->ConvertToContiguousBuffer(&buf);
         BYTE* p = nullptr; DWORD len = 0; buf->Lock(&p, nullptr, &len);
         pcm.insert(pcm.end(), p, p + len); buf->Unlock();
+        if (pcm.size() >= MAX_PCM) break;
     }
     return S_OK;
 }
-static bool BuildCustomAudio() {
-    std::vector<BYTE> raw;
-    if (FAILED(DecodeToPcm(g_musicPath, raw)) || raw.empty()) return false;
+static void SlicePcm5s(const std::vector<BYTE>& full, std::vector<BYTE>& out) {
     const size_t NEED = (size_t)A_RATE * A_CH * 2 * DUR_S;
-    g_customPcm.assign(NEED, 0);
-    size_t pos = 0;
-    while (pos < NEED) { size_t n = min(NEED - pos, raw.size()); memcpy(g_customPcm.data() + pos, raw.data(), n); pos += n; }
-    int16_t* smp = (int16_t*)g_customPcm.data(); size_t total = NEED / 2;
+    out.assign(NEED, 0);
+    if (full.empty()) return;
+    size_t maxStart = full.size() > NEED ? full.size() - NEED : 0;
+    size_t start = 0;
+    if (maxStart > 8) start = ((((size_t)rand() << 15) ^ (size_t)rand()) % (maxStart / 4)) * 4;
+    size_t pos = 0, s = start;
+    while (pos < NEED) {
+        size_t n = min(NEED - pos, full.size() - s);
+        memcpy(out.data() + pos, full.data() + s, n);
+        pos += n; s += n;
+        if (s >= full.size()) s = 0;
+    }
+    int16_t* smp = (int16_t*)out.data(); size_t total = NEED / 2;
     size_t fi = (size_t)(A_RATE * 0.05) * A_CH, fo = (size_t)(A_RATE * 0.30) * A_CH;
     for (size_t i = 0; i < fi && i < total; i++) smp[i] = (int16_t)(smp[i] * (double)i / fi);
     for (size_t i = 0; i < fo && i < total; i++) { size_t idx = total - 1 - i; smp[idx] = (int16_t)(smp[idx] * (double)i / fo); }
-    g_customAudio = true;
-    return true;
 }
 
-// ---------------- Encode: MP4 / H.264 + audio (built-in AAC passthrough OR custom music) ----------------
+// ---------------- Encode: H.264 + audio, per-video random music ----------------
 static HRESULT WriteBufSample(IMFSinkWriter* w, DWORD stream, const BYTE* data, DWORD len, LONGLONG t, LONGLONG d) {
     ComPtr<IMFSample> s; HRESULT hr = MFCreateSample(&s); if (FAILED(hr)) return hr;
     ComPtr<IMFMediaBuffer> b; hr = MFCreateMemoryBuffer(len, &b); if (FAILED(hr)) return hr;
@@ -435,7 +454,7 @@ static HRESULT WriteBufSample(IMFSinkWriter* w, DWORD stream, const BYTE* data, 
     return w->WriteSample(stream, s.Get());
 }
 static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& nv12,
-                             bool passThrough, const std::vector<BYTE>* pcmSrc) {
+                             bool passThrough, const std::vector<BYTE>* pcmSrc, size_t varIdx) {
     ComPtr<IMFAttributes> at; MFCreateAttributes(&at, 2);
     at->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
     at->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
@@ -462,7 +481,6 @@ static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& n
 
     DWORD as = 0;
     if (passThrough) {
-        // zero-cost: pre-encoded AAC frames muxed directly; may be unsupported on some Windows versions
         static const UINT8 asc[2] = { 0x12, 0x10 };
         ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
         ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -478,7 +496,6 @@ static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& n
         hr = w->AddStream(ao.Get(), &as); if (FAILED(hr)) return hr;
         hr = w->SetInputMediaType(as, ao.Get(), nullptr); if (FAILED(hr)) return hr;
     } else {
-        // standard path: PCM to AAC encoder MFT, Windows 8 and newer
         ComPtr<IMFMediaType> ao; MFCreateMediaType(&ao);
         ao->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         ao->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
@@ -509,11 +526,14 @@ static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& n
         if (FAILED(hr)) return hr;
     }
     if (passThrough) {
+        if (varIdx >= g_varFrames.size() || g_varFrames[varIdx].empty()) return E_UNEXPECTED;
+        const std::vector<BYTE>& va = g_varAac[varIdx];
+        const std::vector<std::pair<DWORD,DWORD>>& vf = g_varFrames[varIdx];
         const LONGLONG adur = (LONGLONG)1024 * 10000000LL / A_RATE;
         LONGLONG atime = 0;
-        for (size_t k = 0; k < g_frames.size(); k++) {
+        for (size_t k = 0; k < vf.size(); k++) {
             if (g_cancel.load()) return E_ABORT;
-            hr = WriteBufSample(w.Get(), as, g_aac.data() + g_frames[k].first, g_frames[k].second, atime, adur);
+            hr = WriteBufSample(w.Get(), as, va.data() + vf[k].first, vf[k].second, atime, adur);
             if (FAILED(hr)) return hr;
             atime += adur;
         }
@@ -533,20 +553,21 @@ static HRESULT EncodeMp4Core(const std::wstring& out, const std::vector<BYTE>& n
     }
     return w->Finalize();
 }
-static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12) {
-    // custom music: PCM to AAC at runtime
-    if (g_customAudio && !g_customPcm.empty())
-        return EncodeMp4Core(out, nv12, false, &g_customPcm);
-    // built-in music, step one: try AAC passthrough
-    if (!g_frames.empty()) {
-        HRESULT hr = EncodeMp4Core(out, nv12, true, nullptr);
+static HRESULT EncodeMp4(const std::wstring& out, const std::vector<BYTE>& nv12, size_t varIdx, const std::vector<BYTE>* customPcm) {
+    // custom music: random slice already prepared by the caller
+    if (customPcm && !customPcm->empty())
+        return EncodeMp4Core(out, nv12, false, customPcm, 0);
+    // built-in, fastest: pre-encoded segment passthrough
+    if (varIdx < g_varFrames.size() && !g_varFrames[varIdx].empty()) {
+        HRESULT hr = EncodeMp4Core(out, nv12, true, nullptr, varIdx);
         if (SUCCEEDED(hr)) return hr;
         DeleteFileW(out.c_str());
-        // step two: automatic fallback - runtime AAC from embedded PCM
-        if (!g_bgPcm.empty()) return EncodeMp4Core(out, nv12, false, &g_bgPcm);
-        return hr;
     }
-    if (!g_bgPcm.empty()) return EncodeMp4Core(out, nv12, false, &g_bgPcm);
+    // fallback: random 5s window from decoded full track
+    if (!g_bgPcmFull.empty()) {
+        std::vector<BYTE> pcm; SlicePcm5s(g_bgPcmFull, pcm);
+        return EncodeMp4Core(out, nv12, false, &pcm, 0);
+    }
     return E_UNEXPECTED;
 }
 
@@ -624,7 +645,7 @@ static std::atomic<int> g_prog(0);
 
 static unsigned PoolSize() {
     unsigned K = std::thread::hardware_concurrency();
-    if (K < 2) K = 2; if (K > 8) K = 8;   // capped for 32-bit address space safety
+    if (K < 2) K = 2; if (K > 8) K = 8;
     return K;
 }
 static void EncodeOne(size_t i) {
@@ -636,7 +657,16 @@ static void EncodeOne(size_t i) {
     std::vector<BYTE> nv12; BitmapToNV12(bmp, nv12);
     wchar_t nm[64]; swprintf(nm, 64, L"\\prayer_%03u.mp4", (unsigned)(i + 1));
     std::wstring path = g_runDir + nm;
-    HRESULT hr = EncodeMp4(path, nv12);
+    HRESULT hr;
+    if (!g_musicPath.empty() && !g_musicPcmFull.empty()) {
+        std::vector<BYTE> pcm; SlicePcm5s(g_musicPcmFull, pcm);   // random window per video
+        hr = EncodeMp4(path, nv12, 0, &pcm);
+    } else {
+        size_t vi = 0;
+        if (!g_varValid.empty() && !g_varPick.empty())
+            vi = g_varValid[g_varPick[i % g_varPick.size()] % g_varValid.size()];
+        hr = EncodeMp4(path, nv12, vi, nullptr);
+    }
     if (FAILED(hr)) { DeleteFileW(path.c_str()); g_results[i].hr = hr; g_results[i].path.clear(); }
     else { g_results[i].hr = S_OK; g_results[i].path = path; }
 }
@@ -661,16 +691,26 @@ static void WorkerMain() {
     HRESULT mhr = MFStartup(MF_VERSION);
     if (FAILED(mhr)) { PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)mhr, (LPARAM)0); if (gt) GdiplusShutdown(gt); CoUninitialize(); return; }
     if (!g_musicPath.empty()) {
-        if (!BuildCustomAudio()) {
+        g_musicPcmFull.clear();
+        if (FAILED(DecodeToPcm(g_musicPath, g_musicPcmFull)) || g_musicPcmFull.empty()) {
             PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)MF_E_UNSUPPORTED_FORMAT, (LPARAM)0);
             MFShutdown(); if (gt) GdiplusShutdown(gt); CoUninitialize(); return;
         }
+        g_customAudio = true;
     } else {
         g_customAudio = false;
-    }
-    if (!g_customAudio && g_frames.empty() && g_bgPcm.empty()) {
-        PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0);
-        MFShutdown(); if (gt) GdiplusShutdown(gt); CoUninitialize(); return;
+        g_bgPcmFull.clear();
+        if (!g_bgMp3.empty()) {
+            std::wstring mp = g_baseDir + L"\\bg_src.mp3";
+            HANDLE f = CreateFileW(mp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, g_bgMp3.data(), (DWORD)g_bgMp3.size(), &wr, nullptr); CloseHandle(f); }
+            DecodeToPcm(mp, g_bgPcmFull);
+            DeleteFileW(mp.c_str());
+        }
+        if (g_varCount == 0 && g_bgPcmFull.empty()) {
+            PostMessageW(g_hwnd, WM_APP_FAIL, (WPARAM)E_UNEXPECTED, (LPARAM)0);
+            MFShutdown(); if (gt) GdiplusShutdown(gt); CoUninitialize(); return;
+        }
     }
     g_results.assign(g_lines.size(), EncResult());
     g_next = 0; g_prog = 0;
@@ -679,7 +719,6 @@ static void WorkerMain() {
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < K; t++) pool.emplace_back(EncodeTask);
     for (auto& th : pool) th.join();
-    // recovery pass: retry any failed videos sequentially once memory is released
     for (size_t i = 0; i < g_results.size() && !g_cancel.load(); i++) {
         if (SUCCEEDED(g_results[i].hr)) continue;
         g_results[i].hr = E_FAIL;
@@ -759,7 +798,7 @@ static std::wstring BuildSummary() {
     else if (g_bgMode == 1) s += L"solid color";
     else s += L"black";
     s += L"   \u2022   Music: ";
-    if (g_musicPath.empty()) s += L"built-in";
+    if (g_musicPath.empty()) s += L"built-in, random segments";
     else { const wchar_t* nm = wcsrchr(g_musicPath.c_str(), L'\\'); s += nm ? nm + 1 : g_musicPath.c_str(); }
     return s;
 }
@@ -989,7 +1028,7 @@ static void OnPickMusic() {
 }
 static void OnBuiltInMusic() {
     if (g_busy.load()) return;
-    g_musicPath.clear(); g_customAudio = false; g_customPcm.clear();
+    g_musicPath.clear(); g_customAudio = false; g_musicPcmFull.clear();
     SetStatus(L"Music: built-in track restored.", Color(255, 255, 255, 255));
 }
 static void OnGenerate() {
@@ -1009,6 +1048,11 @@ static void OnGenerate() {
         srand((unsigned)(GetTickCount64() & 0xFFFFFFFFu));
         g_bgPick.resize(lines.size());
         for (size_t i = 0; i < lines.size(); i++) g_bgPick[i] = (size_t)rand() % g_bgPaths.size();
+    }
+    g_varPick.clear();
+    if (!g_varValid.empty()) {
+        g_varPick.resize(lines.size());
+        for (size_t i = 0; i < lines.size(); i++) g_varPick[i] = (size_t)rand() % g_varValid.size();
     }
     wchar_t s[160]; swprintf(s, 160, L"Generating %d videos with %u parallel encoders...", g_total, PoolSize());
     SetStatus(s, Color(255, 255, 255, 255));
