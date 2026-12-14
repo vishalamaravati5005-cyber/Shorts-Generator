@@ -167,7 +167,7 @@ static bool InitAssetsAndFonts() {
 // Boxes (1080x1920): heading 680x200 @ y300, prayer 680x720 @ y540. Clipped, can never touch.
 static const bool PRAYER_ALIGN_TOP = true;
 static const REAL LINE_SPACING_EM = 1.30f;
-static const ARGB HEADING_ARGB    = 0xFFFFFFFFu;  // white heading (black stroke)
+static const ARGB HEADING_ARGB    = 0xFFFFFF00u;  // yellow heading (black stroke)
 static const ARGB PRAYER_ARGB     = 0xFFFFFFFFu;  // white prayer  (black stroke)
 static const REAL STROKE_EM       = 0.10f;        // stroke width = em * this
 
@@ -680,33 +680,38 @@ static void WorkerMain() {
     CoUninitialize();
 }
 
-// ---------------- UI: red & black, rounded, compact, auto-aligned + OPTIONS ----------------
-static const int UI_W = 560, UI_H = 360;
+// ---------------- UI: MODERN borderless window - custom title bar, fully rounded ----------------
+static const int UI_W = 560, UI_H = 372, UI_TITLE = 40;
 static HBRUSH g_editBg = nullptr;
 static bool g_canSave = false;
 static int g_hover = 0, g_pressBtn = 0;
 static bool g_tracking = false;
-static std::wstring g_statusText = L"Ready - paste lines, set options, then Generate (Enter works too).";
+static std::wstring g_statusText = L"Ready - paste lines, set options, then Generate. Enter works too.";
 static Color g_statusColor(255, 255, 255, 255);
 
-struct UiRects { RectF hdr, bord, edit, imgs, color, music, reset, gen, save, prog, row, status; };
+struct UiRects { RectF bar, sub, minb, closeb, bord, edit, imgs, color, music, reset, gen, save, prog, row, status; };
 static UiRects ComputeUI() {
     UiRects u;
     REAL M = Sf(16.f), CW = Sf(UI_W - 32);
-    u.hdr    = RectF(M, Sf(14.f), CW, Sf(20.f));
-    u.bord   = RectF(M, Sf(42.f), CW, Sf(150.f));
-    u.edit   = RectF(M + Sf(3.f), Sf(45.f), CW - Sf(6.f), Sf(144.f));
-    REAL gap = Sf(10.f), ow = (CW - gap * 3.f) / 4.f, oy = Sf(204.f), oh = Sf(30.f);
-    u.imgs   = RectF(M, oy, ow, oh);
-    u.color  = RectF(M + (ow + gap) * 1.f, oy, ow, oh);
-    u.music  = RectF(M + (ow + gap) * 2.f, oy, ow, oh);
-    u.reset  = RectF(M + (ow + gap) * 3.f, oy, ow, oh);
-    REAL bw = (CW - Sf(12.f)) / 2.f, by = Sf(246.f), bh = Sf(36.f);
+    u.bar    = RectF(0.f, 0.f, Sf(UI_W), Sf(UI_TITLE));
+    REAL tbw = Sf(46.f);
+    u.closeb = RectF(Sf(UI_W) - tbw, 0.f, tbw, Sf(UI_TITLE));
+    u.minb   = RectF(Sf(UI_W) - tbw * 2.f, 0.f, tbw, Sf(UI_TITLE));
+    u.sub    = RectF(M, 0.f, u.minb.X - M - Sf(8.f), Sf(UI_TITLE));
+    REAL y0 = Sf(UI_TITLE + 12.f);
+    u.bord   = RectF(M, y0, CW, Sf(150.f));
+    u.edit   = RectF(M + Sf(3.f), y0 + Sf(3.f), CW - Sf(6.f), Sf(144.f));
+    REAL gap = Sf(10.f), ow = (CW - gap * 3.f) / 4.f, oy = y0 + Sf(162.f);
+    u.imgs   = RectF(M, oy, ow, Sf(30.f));
+    u.color  = RectF(M + (ow + gap) * 1.f, oy, ow, Sf(30.f));
+    u.music  = RectF(M + (ow + gap) * 2.f, oy, ow, Sf(30.f));
+    u.reset  = RectF(M + (ow + gap) * 3.f, oy, ow, Sf(30.f));
+    REAL bw = (CW - Sf(12.f)) / 2.f, by = oy + Sf(42.f), bh = Sf(36.f);
     u.gen    = RectF(M, by, bw, bh);
     u.save   = RectF(M + bw + Sf(12.f), by, bw, bh);
-    u.prog   = RectF(M, Sf(294.f), CW, Sf(10.f));
-    u.row    = RectF(M, Sf(310.f), CW, Sf(16.f));
-    u.status = RectF(M, Sf(332.f), CW, Sf(16.f));
+    u.prog   = RectF(M, by + Sf(48.f), CW, Sf(10.f));
+    u.row    = RectF(M, by + Sf(64.f), CW, Sf(16.f));
+    u.status = RectF(M, by + Sf(86.f), CW, Sf(16.f));
     return u;
 }
 static GraphicsPath* RoundRectPath(const RectF& r, REAL rad) {
@@ -777,6 +782,23 @@ static void DrawOptBtn(Graphics& g, const RectF& r, const std::wstring& label, b
     SolidBrush tb(Color(255, 255, 255, 255));
     g.DrawString(label.c_str(), -1, &f, RectF(x + pad, r.Y, bb.Width + 2.f, r.Height), &sf, &tb);
 }
+static void DrawTitleBtn(Graphics& g, const RectF& r, bool isClose, bool hover) {
+    if (hover) {
+        Color hc = isClose ? Color(255, 225, 29, 46) : Color(255, 42, 42, 42);
+        GraphicsPath* p = RoundRectPath(RectF(r.X + Sf(7.f), r.Y + Sf(7.f), r.Width - Sf(14.f), r.Height - Sf(14.f)), Sf(8.f));
+        SolidBrush hb(hc); g.FillPath(&hb, p); delete p;
+    }
+    Pen icon(Color(255, 235, 235, 235), Sf(1.6f));
+    REAL cx = r.X + r.Width / 2.f, cy = r.Y + r.Height / 2.f;
+    if (isClose) {
+        REAL s = Sf(5.f);
+        g.DrawLine(&icon, cx - s, cy - s, cx + s, cy + s);
+        g.DrawLine(&icon, cx + s, cy - s, cx - s, cy + s);
+    } else {
+        REAL s = Sf(6.f);
+        g.DrawLine(&icon, cx - s, cy, cx + s, cy);
+    }
+}
 static void PaintUI(HDC hdc) {
     RECT rc; GetClientRect(g_hwnd, &rc); int w = rc.right, h = rc.bottom;
     if (w < 8 || h < 8) return;
@@ -789,21 +811,31 @@ static void PaintUI(HDC hdc) {
     LinearGradientBrush bg(Rect(0, 0, w, h), Color(255, 18, 18, 18), Color(255, 5, 5, 5), LinearGradientModeVertical);
     g.FillRectangle(&bg, 0, 0, w, h);
 
-    GraphicsPath* ab = RoundRectPath(RectF(u.hdr.X, u.hdr.Y + Sf(1.f), Sf(4.f), u.hdr.Height - Sf(2.f)), Sf(2.f));
-    SolidBrush red(Color(255, 225, 29, 46)); g.FillPath(&red, ab); delete ab;
-    Font fT(&g_famBlack[0], Sf(15.f), FontStyleRegular, UnitPixel);
+    // custom title bar
+    SolidBrush tbb(Color(255, 15, 15, 15));
+    g.FillRectangle(&tbb, u.bar.X, u.bar.Y, u.bar.Width, u.bar.Height);
+    SolidBrush red(Color(255, 225, 29, 46));
+    g.FillEllipse(&red, Sf(16.f), Sf(14.f), Sf(12.f), Sf(12.f));
+    Font fT(&g_famBlack[0], Sf(14.f), FontStyleRegular, UnitPixel);
     SolidBrush white(Color(255, 255, 255, 255));
     StringFormat sfL; sfL.SetAlignment(StringAlignmentNear); sfL.SetLineAlignment(StringAlignmentCenter);
-    g.DrawString(L"SHORTS GENERATOR", -1, &fT, RectF(u.hdr.X + Sf(12.f), u.hdr.Y, u.hdr.Width - Sf(12.f), u.hdr.Height), &sfL, &white);
-    Font fS(&g_famBold[0], Sf(10.5f), FontStyleRegular, UnitPixel);
-    SolidBrush dim(Color(200, 255, 120, 130));
+    g.DrawString(L"SHORTS GENERATOR", -1, &fT, RectF(Sf(36.f), 0.f, Sf(240.f), Sf(UI_TITLE)), &sfL, &white);
+    Font fS(&g_famBold[0], Sf(10.f), FontStyleRegular, UnitPixel);
+    SolidBrush dim(Color(180, 255, 120, 130));
     StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
-    g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264 \u2022 OFFLINE", -1, &fS, u.hdr, &sfR, &dim);
+    g.DrawString(L"1080\u00D71920 \u2022 5s \u2022 H.264 \u2022 OFFLINE", -1, &fS, u.sub, &sfR, &dim);
+    SolidBrush sep(Color(255, 34, 34, 34));
+    g.FillRectangle(&sep, 0.f, Sf(UI_TITLE), (REAL)w, Sf(1.f));
+    DrawTitleBtn(g, u.minb, false, g_hover == 7);
+    DrawTitleBtn(g, u.closeb, true, g_hover == 8);
 
+    // input card
+    SolidBrush card(Color(255, 20, 20, 20));
+    GraphicsPath* cp = RoundRectPath(u.bord, Sf(10.f)); g.FillPath(&card, cp); delete cp;
     Pen border(Color(255, 225, 29, 46), Sf(1.5f));
     GraphicsPath* bp = RoundRectPath(u.bord, Sf(10.f)); g.DrawPath(&border, bp); delete bp;
 
-    // options row
+    // options + main buttons
     wchar_t imgLabel[48];
     if (g_bgMode == 2 && !g_bgRaw.empty()) swprintf(imgLabel, 48, L"Images \u00B7 %u", (unsigned)g_bgRaw.size());
     else wcscpy_s(imgLabel, L"Images");
@@ -811,10 +843,10 @@ static void PaintUI(HDC hdc) {
     DrawOptBtn(g, u.color, L"Color", g_bgMode == 1, g_hover == 4, true, g_bgSolid);
     DrawOptBtn(g, u.music, g_musicPath.empty() ? L"Music" : L"Music \u2713", !g_musicPath.empty(), g_hover == 5, false, Color());
     DrawOptBtn(g, u.reset, L"Reset", false, g_hover == 6, false, Color());
-
     DrawVBtn(g, u.gen, L"Generate Videos", !g_busy.load(), g_hover == 1, g_pressBtn == 1, true);
     DrawVBtn(g, u.save, L"Save All (ZIP)", g_canSave && !g_busy.load(), g_hover == 2, g_pressBtn == 2, false);
 
+    // slim rounded progress
     GraphicsPath* tp = RoundRectPath(u.prog, u.prog.Height / 2.f);
     SolidBrush trk(Color(255, 29, 29, 29)); g.FillPath(&trk, tp); delete tp;
     float frac = g_total > 0 ? (float)g_done / (float)g_total : 0.f;
@@ -837,6 +869,11 @@ static void PaintUI(HDC hdc) {
     StringFormat sfE; sfE.SetTrimming(StringTrimmingEllipsisCharacter); sfE.SetFormatFlags(StringFormatFlagsNoWrap);
     g.DrawString(g_statusText.c_str(), -1, &fSt, u.status, &sfE, &stB);
 
+    // subtle outer border
+    Pen ob(Color(255, 46, 46, 46), 1.f);
+    GraphicsPath* wp = RoundRectPath(RectF(0.5f, 0.5f, (REAL)w - 1.f, (REAL)h - 1.f), Sf(16.f));
+    g.DrawPath(&ob, wp); delete wp;
+
     Graphics scr(hdc); scr.DrawImage(&buf, 0, 0);
 }
 
@@ -849,7 +886,7 @@ static void OnPickImages() {
     ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All files\0*.*\0";
     ofn.lpstrFile = buf.data(); ofn.nMaxFile = (DWORD)buf.size();
     ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    ofn.lpstrTitle = L"Select background image(s)";
+    ofn.lpstrTitle = L"Select background image or images";
     if (!GetOpenFileNameW(&ofn)) return;
     std::vector<std::wstring> picks;
     const wchar_t* p = buf.data();
@@ -881,7 +918,7 @@ static void OnPickImages() {
     }
     if (loaded > 0) {
         g_bgMode = 2;
-        wchar_t s[160]; swprintf(s, 160, L"Background: %u image(s) - each video randomly picks one.", (unsigned)g_bgRaw.size());
+        wchar_t s[160]; swprintf(s, 160, L"Background: %u image or images - each video randomly picks one.", (unsigned)g_bgRaw.size());
         SetStatus(s, Color(255, 255, 255, 255));
     } else SetStatus(L"No valid images could be loaded.", Color(255, 255, 82, 82));
 }
@@ -946,7 +983,7 @@ static void OnSave() {
     wchar_t file[MAX_PATH] = L"Shorts-Generator-Videos.zip";
     OPENFILENAMEW ofn = { sizeof(ofn) };
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = L"ZIP archive (*.zip)\0*.zip\0All files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"ZIP archive\0*.zip\0All files\0*.*\0";
     ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH; ofn.lpstrDefExt = L"zip";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
@@ -962,6 +999,8 @@ static int HitBtn(const POINT& pt) {
     auto inR = [&](const RectF& r) {
         return pt.x >= (LONG)r.X && pt.x <= (LONG)r.GetRight() && pt.y >= (LONG)r.Y && pt.y <= (LONG)r.GetBottom();
     };
+    if (inR(u.closeb)) return 8;
+    if (inR(u.minb)) return 7;
     if (inR(u.gen))  return g_busy.load() ? 0 : 1;
     if (inR(u.save)) return (g_canSave && !g_busy.load()) ? 2 : 0;
     if (g_busy.load()) return 0;
@@ -1018,7 +1057,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         int hb = HitBtn(pt);
-        if (hb) { g_pressBtn = hb; g_hover = hb; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); }
+        if (hb) { g_pressBtn = hb; g_hover = hb; SetCapture(hwnd); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        UiRects u = ComputeUI();
+        if (pt.y <= (LONG)u.bar.GetBottom()) {
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
@@ -1034,6 +1078,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 else if (fire == 4) OnPickColor();
                 else if (fire == 5) OnPickMusic();
                 else if (fire == 6) OnResetOptions();
+                else if (fire == 7) ShowWindow(hwnd, SW_MINIMIZE);
+                else if (fire == 8) SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
         return 0;
@@ -1045,7 +1091,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_DONE: {
         g_busy = false; if (g_worker.joinable()) g_worker.join();
         g_canSave = g_videos.size() > 0;
-        wchar_t s[160]; swprintf(s, 160, L"Done! %u videos generated - click Save All (ZIP).", (unsigned)wParam);
+        wchar_t s[160]; swprintf(s, 160, L"Done! %u videos generated - click Save All ZIP.", (unsigned)wParam);
         SetStatus(s, Color(255, 90, 255, 140));
         return 0;
     }
@@ -1054,7 +1100,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_canSave = g_videos.size() > 0;
         wchar_t s[256];
         if (g_customAudio)
-            swprintf(s, 256, L"Custom music failed (0x%08X). Custom music needs Windows 8+. Built-in music works on all versions.", (unsigned)wParam);
+            swprintf(s, 256, L"Custom music failed 0x%08X. Custom music needs Windows 8+. Built-in music works everywhere.", (unsigned)wParam);
         else if (wParam == (WPARAM)MF_E_UNSUPPORTED_FORMAT)
             swprintf(s, 256, L"Could not decode the selected music file. Try MP3 or WAV.");
         else
@@ -1085,7 +1131,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     HRESULT mhr = MFStartup(MF_VERSION);
     GdiplusStartupInput gsi; GdiplusStartup(&g_gdip, &gsi, nullptr);
     HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
-    if (!InitAssetsAndFonts()) { MessageBoxW(nullptr, L"Failed to initialize bundled fonts/assets.", L"Shorts Generator", MB_ICONERROR); return 1; }
+    if (!InitAssetsAndFonts()) { MessageBoxW(nullptr, L"Failed to initialize bundled fonts and assets.", L"Shorts Generator", MB_ICONERROR); return 1; }
     if (FAILED(mhr)) MessageBoxW(nullptr, L"Media Foundation is unavailable.", L"Shorts Generator", MB_ICONWARNING);
     g_editFont = CreateFontW(-S(15), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Poppins");
@@ -1098,20 +1144,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"ShortsGeneratorWnd";
     RegisterClassExW(&wc);
-    RECT r = { 0, 0, S(UI_W), S(UI_H) };
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    AdjustWindowRect(&r, style, FALSE);
-    int ww = r.right - r.left, wh = r.bottom - r.top;
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Shorts Generator", style,
+    int ww = S(UI_W), wh = S(UI_H);
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Shorts Generator",
+        WS_POPUP | WS_CLIPCHILDREN,
         (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
         ww, wh, nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) return 1;
-    {
-        RECT fr; GetWindowRect(g_hwnd, &fr);
-        int fw = fr.right - fr.left, fh = fr.bottom - fr.top;
-        HRGN wr = CreateRoundRectRgn(0, 0, fw + 1, fh + 1, S(16), S(16));
-        SetWindowRgn(g_hwnd, wr, TRUE);
-    }
+    HRGN wr = CreateRoundRectRgn(0, 0, ww, wh, S(16), S(16));
+    SetWindowRgn(g_hwnd, wr, TRUE);
     ShowWindow(g_hwnd, nCmdShow); UpdateWindow(g_hwnd); SetFocus(g_edit);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
